@@ -7,6 +7,9 @@
     "node": ">=24 <25"
   },
   "scripts": {
+    "dev": "concurrently --kill-others --names daemon,web \"tsx watch src/daemon/main.ts\" \"vite web\"",
+    "build": "tsc -p tsconfig.build.json && vite build web",
+    "start": "node dist/daemon/main.js",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.web.json",
     "lint": "eslint --max-warnings 0 . && prettier --check .",
     "test": "vitest run"
@@ -24,6 +27,7 @@
     "@testing-library/dom": "^10.4.2",
     "@testing-library/preact": "^3.2.6",
     "@types/node": "^24.19.2",
+    "concurrently": "^10.0.7",
     "eslint": "^10.15.0",
     "eslint-config-prettier": "^10.1.8",
     "happy-dom": "^21.0.4",
