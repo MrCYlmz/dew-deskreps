@@ -1,4 +1,8 @@
-import { describe, expect, test } from 'vitest';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { z } from 'zod';
 
 import { createApp } from '../../src/api/app.js';
@@ -64,4 +68,59 @@ describe('unknown API routes', () => {
       );
     },
   );
+});
+
+// AC 6: in production the app serves the built UI (web/dist/) at `/`.
+describe('built UI', () => {
+  let webDist: string;
+
+  beforeEach(async () => {
+    webDist = await mkdtemp(join(tmpdir(), 'deskreps-web-dist-'));
+    await writeFile(
+      join(webDist, 'index.html'),
+      '<!doctype html><title>DeskReps built UI</title>',
+    );
+    await mkdir(join(webDist, 'assets'));
+    await writeFile(join(webDist, 'assets', 'index.js'), 'export {};');
+  });
+
+  afterEach(async () => {
+    await rm(webDist, { recursive: true, force: true });
+  });
+
+  test('/ answers with index.html from the static root', async () => {
+    const app = createApp({ startedAt, staticRoot: webDist });
+
+    const response = await app.request('/');
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toMatch(/^text\/html/);
+    expect(await response.text()).toContain('DeskReps built UI');
+  });
+
+  test('built assets are served as JavaScript', async () => {
+    const app = createApp({ startedAt, staticRoot: webDist });
+
+    const response = await app.request('/assets/index.js');
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toMatch(
+      /^(text|application)\/javascript/,
+    );
+    expect(await response.text()).toBe('export {};');
+  });
+
+  test('the API still answers next to the built UI', async () => {
+    const app = createApp({ startedAt, staticRoot: webDist });
+
+    const state = await app.request('/api/state');
+    const unknown = await app.request('/api/does-not-exist');
+
+    expect(state.status).toBe(200);
+    expect(StateResponseSchema.safeParse(await state.json()).success).toBe(
+      true,
+    );
+    expect(unknown.status).toBe(404);
+    expect(ErrorBodySchema.safeParse(await unknown.json()).success).toBe(true);
+  });
 });
