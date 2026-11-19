@@ -7,6 +7,7 @@ import {
 } from '../../helpers/state';
 
 const unreachableMessage = /can['’]t reach the daemon/i;
+const loadingLine = 'Loading…';
 
 afterEach(() => {
   cleanup();
@@ -28,6 +29,7 @@ describe('TodayPage', () => {
 
     expect(screen.getByText('Session started at 14:07')).toBeTruthy();
     expect(screen.queryByText(unreachableMessage)).toBeNull();
+    expect(screen.queryByText(loadingLine)).toBeNull();
   });
 
   it('shows that it cannot reach the daemon instead of the session line', () => {
@@ -35,11 +37,13 @@ describe('TodayPage', () => {
 
     expect(screen.getByRole('alert').textContent).toMatch(unreachableMessage);
     expect(screen.queryByText(/session started at/i)).toBeNull();
+    expect(screen.queryByText(loadingLine)).toBeNull();
   });
 
-  it('shows neither the session line nor the error while loading', () => {
+  it('shows a plain loading line while loading, and neither the session line nor the error', () => {
     render(<TodayPage viewModel={{ status: 'loading' }} />);
 
+    expect(screen.getByText(loadingLine)).toBeTruthy();
     expect(screen.queryByText(/session started at/i)).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
   });
