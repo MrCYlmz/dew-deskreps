@@ -5,6 +5,7 @@ import './styles/tokens.css';
 import './styles/base.css';
 
 const root = document.getElementById('app');
-if (root) {
-  render(<App api={createApiClient()} />, root);
+if (!root) {
+  throw new Error('index.html has no #app element to render DeskReps into');
 }
+render(<App api={createApiClient()} />, root);

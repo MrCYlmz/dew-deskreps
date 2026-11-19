@@ -10,6 +10,7 @@ interface TodayPageProps {
 export function TodayPage({ viewModel }: TodayPageProps) {
   return (
     <PageLayout title="DeskReps">
+      {viewModel.status === 'loading' && <p>Loading…</p>}
       {viewModel.status === 'ready' && (
         <SessionSummary startedAt={viewModel.state.session.startedAt} />
       )}

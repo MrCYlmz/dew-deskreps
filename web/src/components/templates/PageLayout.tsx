@@ -11,9 +11,7 @@ export function PageLayout({ title, children }: PageLayoutProps) {
       <header class="page-layout__header">
         <h1 class="page-layout__title">{title}</h1>
       </header>
-      <main class="page-layout__main" aria-live="polite">
-        {children}
-      </main>
+      <main class="page-layout__main">{children}</main>
     </div>
   );
 }
