@@ -20,8 +20,7 @@ function rejection(
   return c.json({ error: { code, message } }, status);
 }
 
-// SR-4: only the headers the playbook lists; the browser gets no CORS headers
-// from anywhere in the daemon.
+// SR-4: only the headers the playbook lists.
 const securityHeaders = secureHeaders({
   contentSecurityPolicy: {
     defaultSrc: ["'self'"],
@@ -84,8 +83,9 @@ const writeCheck: MiddlewareHandler = async (c, next) => {
 
   const origin = c.req.header('origin');
   const fetchSite = c.req.header('sec-fetch-site');
-  // The Host check already passed, so the request URL names our own origin.
-  const ownOrigin = new URL(c.req.url).origin;
+  // The Host check already passed, so the Host header names our own origin.
+  // The request URL may not: an absolute-form request line names its own.
+  const ownOrigin = `http://${String(c.req.header('host'))}`;
   if (
     (origin !== undefined && origin !== ownOrigin) ||
     (fetchSite !== undefined && !ALLOWED_FETCH_SITES.has(fetchSite))
