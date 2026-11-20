@@ -23,8 +23,10 @@ export interface RunningDaemon {
 export async function startDaemon(
   options: DaemonOptions,
 ): Promise<RunningDaemon> {
+  let boundPort = options.port;
   const app = createApp({
     startedAt: options.clock.now(),
+    port: () => boundPort,
     ...(options.staticRoot !== undefined && {
       staticRoot: options.staticRoot,
     }),
@@ -43,6 +45,7 @@ export async function startDaemon(
     );
     server.once('error', reject);
   });
+  boundPort = address.port;
 
   return {
     port: address.port,
