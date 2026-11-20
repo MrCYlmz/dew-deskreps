@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { DataFile } from '../../src/domain/types.js';
 import { LoadRefusedError, StorageError } from '../../src/storage/errors.js';
 import { openJsonStore } from '../../src/storage/json-store.js';
-import type { Repository } from '../../src/storage/repository.js';
+import type { Repository } from '../../src/domain/ports.js';
 import {
   dataFile,
   entry,

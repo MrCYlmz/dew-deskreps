@@ -1,4 +1,4 @@
-import type { Clock } from '../../src/daemon/clock.js';
+import type { Clock } from '../../src/domain/ports.js';
 
 export class FakeClock implements Clock {
   #now: Date;
