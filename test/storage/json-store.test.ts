@@ -823,7 +823,7 @@ describe('read-only data (review round 1)', () => {
     await expect(
       repository.update((current) => {
         // @ts-expect-error the value passed to change() is read-only
-        current.entries.push(entry(pushUps.id));
+        current.entries = [...current.entries, entry(pushUps.id)];
         return current;
       }),
     ).rejects.toThrow();
