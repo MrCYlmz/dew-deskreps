@@ -1,9 +1,16 @@
-import { mkdir, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
-import type { DataFile } from '../../src/domain/types.js';
+import type { Repository } from '../../src/domain/ports.js';
 import { writeExtraBackup } from '../../src/storage/backups.js';
 import { openJsonStore } from '../../src/storage/json-store.js';
 import {
@@ -43,7 +50,9 @@ afterEach(async () => {
   await removeTempDir(tempDir);
 });
 
-function addEntry(current: DataFile): DataFile {
+function addEntry(
+  current: ReturnType<Repository['data']>,
+): ReturnType<Repository['data']> {
   return { ...current, entries: [...current.entries, entry(pushUps.id)] };
 }
 
@@ -185,6 +194,50 @@ describe('daily backups (AC 11)', () => {
     expect(await modeOf(join(dataDir, 'data.json.bak.1'))).toBe(0o600);
     expect(await modeOf(join(dataDir, 'data.json.bak.2'))).toBe(0o600);
   });
+  test.skipIf(process.getuid?.() === 0)(
+    'two failed writes in a row lose no backup generation',
+    async () => {
+      await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
+      await writeGenerations(7, yesterday);
+      const repository = await openJsonStore({ dataDir, clock });
+      const generations = await backupContents();
+      // An unreadable data.json makes the copy to .bak.1 fail.
+      await chmod(join(dataDir, 'data.json'), 0o000);
+
+      await repository.update(addEntry).catch(() => undefined);
+      await chmod(join(dataDir, 'data.json'), 0o000);
+      await repository.update(addEntry).catch(() => undefined);
+
+      expect(await backupContents()).toEqual(generations);
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    'after failed writes the next write rotates every generation once',
+    async () => {
+      await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
+      await writeGenerations(7, yesterday);
+      const repository = await openJsonStore({ dataDir, clock });
+      const beforeWrites = await currentFile();
+      await chmod(join(dataDir, 'data.json'), 0o000);
+      await repository.update(addEntry).catch(() => undefined);
+      await chmod(join(dataDir, 'data.json'), 0o000);
+      await repository.update(addEntry).catch(() => undefined);
+      await chmod(join(dataDir, 'data.json'), 0o600);
+
+      await repository.update(addEntry);
+
+      expect(await backupContents()).toEqual({
+        'data.json.bak.1': beforeWrites,
+        'data.json.bak.2': 'generation 1',
+        'data.json.bak.3': 'generation 2',
+        'data.json.bak.4': 'generation 3',
+        'data.json.bak.5': 'generation 4',
+        'data.json.bak.6': 'generation 5',
+        'data.json.bak.7': 'generation 6',
+      });
+    },
+  );
 });
 
 describe('extra backups (AC 12)', () => {

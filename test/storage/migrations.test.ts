@@ -222,3 +222,18 @@ test('an older schemaVersion whose own step is missing refuses, even when later 
 
   expect(error.message).toContain('schema -1');
 });
+
+test('an existing before-migration backup of the same second refuses and is kept, data.json untouched', async () => {
+  const original = JSON.stringify(versionZeroFile);
+  await writeFile(join(dataDir, 'data.json'), original, { mode: 0o600 });
+  await writeFile(join(dataDir, backupName), 'earlier backup', { mode: 0o600 });
+
+  await refusal(
+    openJsonStore({ dataDir, clock, migrations: [renameLogsToEntries] }),
+  );
+
+  expect(await readFile(join(dataDir, backupName), 'utf8')).toBe(
+    'earlier backup',
+  );
+  expect(await readFile(join(dataDir, 'data.json'), 'utf8')).toBe(original);
+});

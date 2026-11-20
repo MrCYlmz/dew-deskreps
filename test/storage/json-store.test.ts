@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
+import type * as FsPromises from 'node:fs/promises';
 import {
   chmod,
+  type FileHandle,
   mkdir,
+  open as openFile,
   readdir,
   readFile,
+  symlink,
   utimes,
   writeFile,
 } from 'node:fs/promises';
@@ -12,7 +16,6 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import type { DataFile } from '../../src/domain/types.js';
 import { LoadRefusedError, StorageError } from '../../src/storage/errors.js';
 import { openJsonStore } from '../../src/storage/json-store.js';
 import type { Repository } from '../../src/domain/ports.js';
@@ -28,6 +31,20 @@ import {
   writeDataFile,
 } from '../helpers/data-file.js';
 import { FakeClock } from '../helpers/fake-clock.js';
+import {
+  clearForeignOwners,
+  reportForeignOwner,
+} from '../helpers/foreign-owner.js';
+import { hasControlCharacter } from '../helpers/text.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const { withForeignOwners } = await import('../helpers/foreign-owner.js');
+  return withForeignOwners(await importOriginal<typeof FsPromises>());
+});
+
+// The data as the repository hands it out, read-only by the architect's
+// decision of review round 1.
+type StoredData = ReturnType<Repository['data']>;
 
 const now = new Date('2026-11-20T09:15:30.000Z');
 // `<ts>` of `now` in file names: UTC as YYYYMMDDTHHMMSSZ (SPEC §2).
@@ -48,6 +65,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  clearForeignOwners();
   await chmod(dataDir, 0o700).catch(() => undefined);
   await removeTempDir(tempDir);
 });
@@ -64,10 +82,10 @@ async function writeCurrentBackup(): Promise<void> {
 }
 
 function withEntry(
-  current: DataFile,
+  current: StoredData,
   exerciseId: string,
   at = '2026-11-20T08:00:00.000Z',
-): DataFile {
+): StoredData {
   return {
     ...current,
     entries: [...current.entries, entry(exerciseId, { at })],
@@ -94,6 +112,33 @@ async function storageFailure(
   expect(error).toBeInstanceOf(StorageError);
   if (!(error instanceof StorageError)) throw new Error('no storage error');
   return error;
+}
+
+function isFileHandle(value: unknown): value is FileHandle {
+  return typeof value === 'object' && value !== null && 'sync' in value;
+}
+
+// A real file system cannot be made to fail an fsync on demand, so every
+// flush of a directory handle fails with EIO; a file is still flushed, with
+// datasync.
+async function failDirectoryFlushes(): Promise<void> {
+  const probe = await openFile(dataDir, 'r');
+  const prototype: unknown = Object.getPrototypeOf(probe);
+  await probe.close();
+  if (!isFileHandle(prototype)) throw new Error('no FileHandle prototype');
+  vi.spyOn(prototype, 'sync').mockImplementation(async function (
+    this: FileHandle,
+  ) {
+    if ((await this.stat()).isDirectory()) {
+      throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' });
+    }
+    await this.datasync();
+  });
+}
+
+function isDeeplyFrozen(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return true;
+  return Object.isFrozen(value) && Object.values(value).every(isDeeplyFrozen);
 }
 
 describe('loading (AC 6–9)', () => {
@@ -287,6 +332,69 @@ describe('loading (AC 6–9)', () => {
     );
   });
 
+  test('after the clock was set back, the file just set aside is kept although older set-aside files carry later stamps', async () => {
+    const later = [
+      'data.json.invalid-20271101T000000Z',
+      'data.json.invalid-20271102T000000Z',
+      'data.json.invalid-20271103T000000Z',
+      'data.json.invalid-20271104T000000Z',
+      'data.json.invalid-20271105T000000Z',
+    ];
+    for (const name of later) {
+      await writeFile(join(dataDir, name), name, { mode: 0o600 });
+    }
+    await writeFile(join(dataDir, 'data.json'), 'latest data', {
+      mode: 0o600,
+    });
+
+    await refusal(open());
+
+    const setAside = (await readdir(dataDir)).filter((name) =>
+      name.startsWith('data.json.invalid-'),
+    );
+    expect(setAside).toHaveLength(5);
+    expect(
+      await readFile(join(dataDir, `data.json.invalid-${nowStamp}`), 'utf8'),
+    ).toBe('latest data');
+  });
+
+  test('a set-aside in the same second as an earlier one never overwrites it', async () => {
+    const earlier = join(dataDir, `data.json.invalid-${nowStamp}`);
+    await writeFile(earlier, 'earlier data', { mode: 0o600 });
+    await writeFile(join(dataDir, 'data.json'), 'later data', { mode: 0o600 });
+
+    await refusal(open());
+
+    expect(await readFile(earlier, 'utf8')).toBe('earlier data');
+    const kept: string[] = [];
+    for (const name of await readdir(dataDir)) {
+      kept.push(await readFile(join(dataDir, name), 'utf8'));
+    }
+    expect(kept).toContain('later data');
+  });
+
+  test('an unknown key with control characters is named escaped, in one line', async () => {
+    await writeDataFile(dataDir, {
+      ...dataFile(),
+      ['bad\u001b[31m\u0007\nkey\u007f\u009b']: 1,
+    });
+
+    const error = await refusal(open());
+
+    expect(hasControlCharacter(error.message)).toBe(false);
+    expect(error.message).toContain('bad');
+    expect(error.message).toContain('key');
+  });
+
+  test('a very long unknown key is cut short in the refusal', async () => {
+    await writeDataFile(dataDir, { ...dataFile(), ['k'.repeat(200_000)]: 1 });
+
+    const error = await refusal(open());
+
+    expect(error.message).toContain('kkkk');
+    expect(error.message.length).toBeLessThan(1_000);
+  });
+
   test('a newer schemaVersion refuses with the update line and leaves the file untouched', async () => {
     const newer = JSON.stringify({ ...dataFile(), schemaVersion: 2 });
     await writeFile(join(dataDir, 'data.json'), newer, { mode: 0o600 });
@@ -454,6 +562,21 @@ describe('writing (AC 3, 4)', () => {
       expect(await readDataFile(dataDir)).toEqual(repository.data());
     },
   );
+  test('a directory flush failing after the rename still counts as written', async () => {
+    const pushUps = exercise();
+    await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
+    await writeCurrentBackup();
+    const repository = await open();
+    await failDirectoryFlushes();
+
+    const updated = await repository.update((current) =>
+      withEntry(current, pushUps.id),
+    );
+
+    expect(updated.entries).toHaveLength(1);
+    expect(repository.data()).toEqual(updated);
+    expect(await readDataFile(dataDir)).toEqual(updated);
+  });
 });
 
 describe('count limits (AC 5)', () => {
@@ -599,5 +722,113 @@ describe('file modes and ownership (AC 16)', () => {
     await refusal(open());
 
     expect(await readdir(dataDir)).toEqual([]);
+  });
+
+  test.each(['data.json.bak.3', 'data.json.before-migration-20261101T080000Z'])(
+    'a symlink named %s is not followed: its target keeps its mode',
+    async (name) => {
+      await writeDataFile(dataDir, dataFile({ exercises: [exercise()] }));
+      const target = join(tempDir, 'elsewhere.txt');
+      await writeFile(target, 'not the daemon', { mode: 0o644 });
+      await symlink(target, join(dataDir, name));
+
+      await open().catch(() => undefined);
+
+      expect(await modeOf(target)).toBe(0o644);
+      expect(await readFile(target, 'utf8')).toBe('not the daemon');
+    },
+  );
+
+  test.each(['data.json', 'data.json.bak.1'])(
+    '%s owned by another user refuses and data.json stays as it was',
+    async (name) => {
+      await writeDataFile(dataDir, dataFile({ exercises: [exercise()] }));
+      if (name !== 'data.json') {
+        await writeFile(join(dataDir, name), 'backup', { mode: 0o600 });
+      }
+      const before = await readFile(join(dataDir, 'data.json'), 'utf8');
+      reportForeignOwner(join(dataDir, name));
+
+      await refusal(open());
+
+      expect(await readFile(join(dataDir, 'data.json'), 'utf8')).toBe(before);
+    },
+  );
+});
+
+describe('read-only data (review round 1)', () => {
+  test('data() hands out deeply frozen data that refuses changes', async () => {
+    const pushUps = exercise();
+    const reminderForEntry = reminder({ status: 'done' });
+    await writeDataFile(
+      dataDir,
+      dataFile({
+        exercises: [pushUps],
+        entries: [entry(pushUps.id, { reminderId: reminderForEntry.id })],
+        reminders: [reminderForEntry],
+      }),
+    );
+
+    const repository = await open();
+
+    const stored = repository.data();
+    expect(isDeeplyFrozen(stored)).toBe(true);
+    for (const storedExercise of stored.exercises) {
+      expect(() => {
+        // @ts-expect-error the repository hands out read-only data
+        storedExercise.name = 'Renamed';
+      }).toThrow(TypeError);
+    }
+    expect(repository.data().exercises[0]?.name).toBe(pushUps.name);
+  });
+
+  test('data() is still frozen after an update', async () => {
+    const pushUps = exercise();
+    await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
+    await writeCurrentBackup();
+    const repository = await open();
+
+    await repository.update((current) => withEntry(current, pushUps.id));
+
+    expect(isDeeplyFrozen(repository.data())).toBe(true);
+  });
+
+  test('the value passed to change() is deeply frozen', async () => {
+    const pushUps = exercise();
+    await writeDataFile(
+      dataDir,
+      dataFile({ exercises: [pushUps], entries: [entry(pushUps.id)] }),
+    );
+    await writeCurrentBackup();
+    const repository = await open();
+    const seen: unknown[] = [];
+
+    await repository.update((current) => {
+      seen.push(current);
+      return withEntry(current, pushUps.id);
+    });
+
+    expect(seen).toHaveLength(1);
+    expect(isDeeplyFrozen(seen[0])).toBe(true);
+  });
+
+  test('a change that edits the current data in place is refused and changes neither the data nor data.json', async () => {
+    const pushUps = exercise();
+    const file = dataFile({ exercises: [pushUps] });
+    await writeDataFile(dataDir, file);
+    await writeCurrentBackup();
+    const repository = await open();
+    const before = await readFile(join(dataDir, 'data.json'), 'utf8');
+
+    await expect(
+      repository.update((current) => {
+        // @ts-expect-error the value passed to change() is read-only
+        current.entries.push(entry(pushUps.id));
+        return current;
+      }),
+    ).rejects.toThrow();
+
+    expect(repository.data()).toEqual(file);
+    expect(await readFile(join(dataDir, 'data.json'), 'utf8')).toBe(before);
   });
 });

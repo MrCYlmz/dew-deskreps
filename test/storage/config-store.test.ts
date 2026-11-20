@@ -1,3 +1,4 @@
+import type * as FsPromises from 'node:fs/promises';
 import { chmod, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -10,6 +11,16 @@ import {
   LoadRefusedError,
 } from '../../src/storage/errors.js';
 import { makeTempDir, modeOf, removeTempDir } from '../helpers/data-file.js';
+import {
+  clearForeignOwners,
+  reportForeignOwner,
+} from '../helpers/foreign-owner.js';
+import { hasControlCharacter } from '../helpers/text.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const { withForeignOwners } = await import('../helpers/foreign-owner.js');
+  return withForeignOwners(await importOriginal<typeof FsPromises>());
+});
 
 // SPEC §3.2 Config and §3.5 config file (A15, A44).
 const specDefaults: Config = {
@@ -45,6 +56,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  clearForeignOwners();
   await removeTempDir(tempDir);
 });
 
@@ -370,6 +382,32 @@ describe('unknown and retired keys (AC 14, A15, A44)', () => {
     expect(error.message).toContain('meetings.mic.pollSecond');
   });
 
+  test.each([
+    ['a top-level', (key: string) => ({ [key]: 1 })],
+    ['a nested', (key: string) => ({ meetings: { mic: { [key]: 1 } } })],
+  ])(
+    '%s unknown key with control characters is named escaped, in one line',
+    async (_name, withKey) => {
+      await writeConfigFile(withKey('bad\u001b[31m\u0007\nkey\u007f\u009b'));
+
+      const error = await loadRefusal();
+
+      expect(error.message).toMatch(/^config\.json: /);
+      expect(hasControlCharacter(error.message)).toBe(false);
+      expect(error.message).toContain('bad');
+      expect(error.message).toContain('key');
+    },
+  );
+
+  test('a very long unknown key is cut short in the refusal', async () => {
+    await writeConfigFile({ ['k'.repeat(200_000)]: 1 });
+
+    const error = await loadRefusal();
+
+    expect(error.message).toMatch(/^config\.json: kkkk/);
+    expect(error.message.length).toBeLessThan(1_000);
+  });
+
   test('a retired top-level key is dropped on load', async () => {
     await writeConfigFile({ intervalMinutes: 30, workHours: '9-17' });
 
@@ -484,6 +522,13 @@ describe('file modes and ownership (AC 16)', () => {
     await writeConfigFile({});
     const ownUid = process.getuid?.() ?? 0;
     vi.spyOn(process, 'getuid').mockReturnValue(ownUid + 1);
+
+    await loadRefusal();
+  });
+
+  test('a config.json owned by another user refuses', async () => {
+    await writeConfigFile({});
+    reportForeignOwner(join(configDir, 'config.json'));
 
     await loadRefusal();
   });
