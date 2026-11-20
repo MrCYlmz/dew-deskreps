@@ -1,4 +1,5 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { request, type IncomingHttpHeaders } from 'node:http';
 import { connect } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import { afterEach, expect, test } from 'vitest';
 import { StateResponseSchema } from '../../src/api/contract.js';
 import { startDaemon, type RunningDaemon } from '../../src/daemon/daemon.js';
 import { FakeClock } from '../helpers/fake-clock.js';
+import { ErrorBodySchema, securityHeaders } from '../helpers/http.js';
 
 let daemon: RunningDaemon | undefined;
 let webDist: string | undefined;
@@ -128,4 +130,170 @@ test('the daemon serves the built UI from its static root at /', async () => {
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toMatch(/^text\/html/);
   expect(await response.text()).toContain('DeskReps built UI');
+});
+
+interface RawResponse {
+  status: number;
+  headers: IncomingHttpHeaders;
+  body: string;
+}
+
+// node:http, unlike fetch, sends the Host header as given and streams a body
+// in chunks without a Content-Length.
+function rawRequest(
+  port: number,
+  options: {
+    path: string;
+    host?: string;
+    method?: string;
+    headers?: Record<string, string>;
+    chunks?: Uint8Array[];
+  },
+): Promise<RawResponse> {
+  return new Promise((resolve, reject) => {
+    const outgoing = request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: options.path,
+        method: options.method ?? 'GET',
+        headers: {
+          ...options.headers,
+          host: options.host ?? `127.0.0.1:${String(port)}`,
+        },
+        agent: false,
+      },
+      (incoming) => {
+        let body = '';
+        incoming.setEncoding('utf8');
+        incoming.on('data', (chunk: string) => {
+          body += chunk;
+        });
+        incoming.on('end', () => {
+          resolve({
+            status: incoming.statusCode ?? 0,
+            headers: incoming.headers,
+            body,
+          });
+        });
+      },
+    );
+    outgoing.on('error', reject);
+    for (const chunk of options.chunks ?? []) outgoing.write(chunk);
+    outgoing.end();
+  });
+}
+
+function errorCode(response: RawResponse): string {
+  return ErrorBodySchema.parse(JSON.parse(response.body)).error.code;
+}
+
+// AC 18: the Host check uses the port the daemon actually bound.
+test.each(['127.0.0.1', 'localhost'])(
+  'the daemon answers Host %s with the port it bound',
+  async (hostname) => {
+    daemon = await startDaemon({
+      clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
+      port: 0,
+    });
+
+    const response = await rawRequest(daemon.port, {
+      path: '/api/state',
+      host: `${hostname}:${String(daemon.port)}`,
+    });
+
+    expect(response.status).toBe(200);
+  },
+);
+
+test.each([
+  ['the default port instead of the bound one', '127.0.0.1:4777'],
+  ['a foreign name on the bound port', 'evil.example:{port}'],
+])(
+  'the daemon answers a Host with %s with 403 forbidden_host',
+  async (_name, hostTemplate) => {
+    daemon = await startDaemon({
+      clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
+      port: 0,
+    });
+
+    const response = await rawRequest(daemon.port, {
+      path: '/api/state',
+      host: hostTemplate.replace('{port}', String(daemon.port)),
+    });
+
+    expect(response.status).toBe(403);
+    expect(errorCode(response)).toBe('forbidden_host');
+  },
+);
+
+// AC 17 and 21 over a real connection, the built UI included.
+test.each(['/api/state', '/'])(
+  'the daemon sends the security headers and no CORS headers on %s',
+  async (path) => {
+    webDist = await mkdtemp(join(tmpdir(), 'deskreps-web-dist-'));
+    await writeFile(
+      join(webDist, 'index.html'),
+      '<!doctype html><title>DeskReps built UI</title>',
+    );
+    daemon = await startDaemon({
+      clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
+      port: 0,
+      staticRoot: webDist,
+    });
+
+    const response = await rawRequest(daemon.port, {
+      path,
+      headers: { origin: 'http://evil.example' },
+    });
+
+    expect(response.status).toBe(200);
+    for (const [name, value] of Object.entries(securityHeaders)) {
+      expect(response.headers[name], name).toBe(value);
+    }
+    expect(
+      Object.keys(response.headers).filter((name) =>
+        name.startsWith('access-control-'),
+      ),
+    ).toEqual([]);
+  },
+);
+
+// AC 19: node:http keeps an absolute-form request line as the path, and the
+// server must still take the own origin from the Host header.
+test('the daemon answers a write in absolute form from the Origin its URL names with 403 forbidden_origin', async () => {
+  daemon = await startDaemon({
+    clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
+    port: 0,
+  });
+
+  const response = await rawRequest(daemon.port, {
+    path: 'http://evil.example/api/x',
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      origin: 'http://evil.example',
+    },
+  });
+
+  expect(response.status).toBe(403);
+  expect(errorCode(response)).toBe('forbidden_origin');
+});
+
+// AC 20: a chunked body announces no length, so only counting catches it.
+test('the daemon answers a chunked body over 64 KiB with 413 payload_too_large', async () => {
+  daemon = await startDaemon({
+    clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
+    port: 0,
+  });
+
+  const response = await rawRequest(daemon.port, {
+    path: '/api/state',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    chunks: [new Uint8Array(64 * 1024), new Uint8Array(1)],
+  });
+
+  expect(response.status).toBe(413);
+  expect(errorCode(response)).toBe('payload_too_large');
 });
