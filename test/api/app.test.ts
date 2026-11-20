@@ -3,26 +3,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
-import { z } from 'zod';
 
 import { createApp } from '../../src/api/app.js';
 import { StateResponseSchema } from '../../src/api/contract.js';
+import { appPort, daemonRequest, ErrorBodySchema } from '../helpers/http.js';
 
 const startedAt = new Date('2026-11-19T08:15:00.000Z');
 
-// Playbook API conventions: errors are `{ error: { code, message } }`.
-const ErrorBodySchema = z.strictObject({
-  error: z.strictObject({
-    code: z.string().min(1),
-    message: z.string().min(1),
-  }),
-});
-
 describe('GET /api/state', () => {
   test('answers 200 with a body that matches the contract', async () => {
-    const app = createApp({ startedAt });
+    const app = createApp({ startedAt, port: () => appPort });
 
-    const response = await app.request('/api/state');
+    const response = await app.request(daemonRequest('/api/state'));
 
     expect(response.status).toBe(200);
     expect(StateResponseSchema.safeParse(await response.json()).success).toBe(
@@ -31,18 +23,18 @@ describe('GET /api/state', () => {
   });
 
   test('reports the session start time', async () => {
-    const app = createApp({ startedAt });
+    const app = createApp({ startedAt, port: () => appPort });
 
-    const response = await app.request('/api/state');
+    const response = await app.request(daemonRequest('/api/state'));
     const state = StateResponseSchema.parse(await response.json());
 
     expect(new Date(state.session.startedAt)).toEqual(startedAt);
   });
 
   test('has no pending reminder, no next due time and no meeting yet', async () => {
-    const app = createApp({ startedAt });
+    const app = createApp({ startedAt, port: () => appPort });
 
-    const response = await app.request('/api/state');
+    const response = await app.request(daemonRequest('/api/state'));
     const state = StateResponseSchema.parse(await response.json());
 
     expect(state.pendingReminder).toBeNull();
@@ -55,9 +47,9 @@ describe('unknown API routes', () => {
   test.each(['/api/does-not-exist', '/api/state/extra', '/api/'])(
     '%s answers 404 with the error shape',
     async (path) => {
-      const app = createApp({ startedAt });
+      const app = createApp({ startedAt, port: () => appPort });
 
-      const response = await app.request(path);
+      const response = await app.request(daemonRequest(path));
 
       expect(response.status).toBe(404);
       expect(response.headers.get('content-type')).toMatch(
@@ -89,9 +81,13 @@ describe('built UI', () => {
   });
 
   test('/ answers with index.html from the static root', async () => {
-    const app = createApp({ startedAt, staticRoot: webDist });
+    const app = createApp({
+      startedAt,
+      port: () => appPort,
+      staticRoot: webDist,
+    });
 
-    const response = await app.request('/');
+    const response = await app.request(daemonRequest('/'));
 
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toMatch(/^text\/html/);
@@ -99,9 +95,13 @@ describe('built UI', () => {
   });
 
   test('built assets are served as JavaScript', async () => {
-    const app = createApp({ startedAt, staticRoot: webDist });
+    const app = createApp({
+      startedAt,
+      port: () => appPort,
+      staticRoot: webDist,
+    });
 
-    const response = await app.request('/assets/index.js');
+    const response = await app.request(daemonRequest('/assets/index.js'));
 
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toMatch(
@@ -111,10 +111,14 @@ describe('built UI', () => {
   });
 
   test('the API still answers next to the built UI', async () => {
-    const app = createApp({ startedAt, staticRoot: webDist });
+    const app = createApp({
+      startedAt,
+      port: () => appPort,
+      staticRoot: webDist,
+    });
 
-    const state = await app.request('/api/state');
-    const unknown = await app.request('/api/does-not-exist');
+    const state = await app.request(daemonRequest('/api/state'));
+    const unknown = await app.request(daemonRequest('/api/does-not-exist'));
 
     expect(state.status).toBe(200);
     expect(StateResponseSchema.safeParse(await state.json()).success).toBe(
