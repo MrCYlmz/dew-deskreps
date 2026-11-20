@@ -259,6 +259,27 @@ test.each(['/api/state', '/'])(
   },
 );
 
+// AC 19: node:http keeps an absolute-form request line as the path, and the
+// server must still take the own origin from the Host header.
+test('the daemon answers a write in absolute form from the Origin its URL names with 403 forbidden_origin', async () => {
+  daemon = await startDaemon({
+    clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
+    port: 0,
+  });
+
+  const response = await rawRequest(daemon.port, {
+    path: 'http://evil.example/api/x',
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      origin: 'http://evil.example',
+    },
+  });
+
+  expect(response.status).toBe(403);
+  expect(errorCode(response)).toBe('forbidden_origin');
+});
+
 // AC 20: a chunked body announces no length, so only counting catches it.
 test('the daemon answers a chunked body over 64 KiB with 413 payload_too_large', async () => {
   daemon = await startDaemon({

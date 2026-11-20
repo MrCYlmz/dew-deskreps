@@ -280,6 +280,27 @@ describe('AC 19: origin of writes', () => {
     );
   });
 
+  // A request line in absolute form names a URL of its own; the browser
+  // addressed the host in the Host header, so that is the own origin.
+  function absoluteFormWrite(origin: string): Request {
+    return new Request('http://evil.example/api/state', {
+      method: 'POST',
+      headers: { ...json, host: ownHost, origin },
+    });
+  }
+
+  test('a write whose URL names the foreign Origin is still checked against the Host', async () => {
+    await expectRejection(
+      await app.request(absoluteFormWrite('http://evil.example')),
+      403,
+      'forbidden_origin',
+    );
+  });
+
+  test('a write from the Host’s origin passes whatever host the URL names', async () => {
+    await expectPassedSecurity(await app.request(absoluteFormWrite(ownOrigin)));
+  });
+
   test('a foreign Origin is rejected before the body size', async () => {
     await expectRejection(
       await send('/api/state', {
@@ -372,7 +393,8 @@ describe('AC 21: no CORS', () => {
         },
       });
 
-      expect([403, 415]).toContain(response.status);
+      // A preflight carries no Content-Type, and step 3 checks that first.
+      expect(response.status).toBe(415);
       expect(corsHeaderNames(response)).toEqual([]);
     },
   );
