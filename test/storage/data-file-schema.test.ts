@@ -484,8 +484,17 @@ describe('text limits (SPEC §3.3, A32)', () => {
     });
   });
 
-  test('an exercise name of only spaces is refused, since names are trimmed', async () => {
-    await expectRefused(fileWithExercise({ name: '   ' }), 'exercises.0.name');
+  // The API trims names on input, so a stored name is already trimmed (AC 1).
+  test.each([
+    ['leading spaces', '  Push-ups'],
+    ['trailing spaces', 'Push-ups '],
+    ['only spaces', '   '],
+  ])('an exercise name with %s is refused', async (_name, name) => {
+    await expectRefused(fileWithExercise({ name }), 'exercises.0.name');
+  });
+
+  test('an exercise name with spaces inside is accepted', async () => {
+    await expectLoads(fileWithExercise({ name: 'Archer push ups' }));
   });
 
   test('text outside the control ranges, such as umlauts and arrows, is accepted', async () => {

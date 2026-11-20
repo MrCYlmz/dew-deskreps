@@ -64,6 +64,16 @@ const versionZeroFile = {
   reminders: [],
 };
 
+async function refusal(promise: Promise<unknown>): Promise<Error> {
+  const error = await promise.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(LoadRefusedError);
+  if (!(error instanceof LoadRefusedError)) throw new Error('not refused');
+  return error;
+}
+
 beforeEach(async () => {
   process.umask(0o022);
   tempDir = await makeTempDir();
@@ -158,13 +168,57 @@ test('a current file runs no step and gets no before-migration backup', async ()
   ).toEqual([]);
 });
 
-test('a migrated file that fails validation refuses to load and keeps the before-migration backup', async () => {
+test('a migrated file that fails validation is set aside as data.json.invalid-<ts> and loading refuses', async () => {
   const original = JSON.stringify({ ...versionZeroFile, exercises: 'broken' });
   await writeFile(join(dataDir, 'data.json'), original, { mode: 0o600 });
 
-  await expect(
+  const error = await refusal(
     openJsonStore({ dataDir, clock, migrations: [renameLogsToEntries] }),
-  ).rejects.toThrow(LoadRefusedError);
+  );
+
+  const setAside = 'data.json.invalid-20261120T091530Z';
+  expect(await readFile(join(dataDir, setAside), 'utf8')).toBe(original);
+  expect(await modeOf(join(dataDir, setAside))).toBe(0o600);
+  expect(await readdir(dataDir)).not.toContain('data.json');
+  expect(error.message).not.toContain('\n');
+  expect(error.message).toContain(setAside);
+  expect(error.message).toContain('exercises');
+  expect(error.message).toContain(
+    `cp ${dataDir}/data.json.bak.1 ${dataDir}/data.json`,
+  );
+});
+
+test('a migrated file that fails validation keeps its before-migration backup', async () => {
+  const original = JSON.stringify({ ...versionZeroFile, exercises: 'broken' });
+  await writeFile(join(dataDir, 'data.json'), original, { mode: 0o600 });
+
+  await refusal(
+    openJsonStore({ dataDir, clock, migrations: [renameLogsToEntries] }),
+  );
 
   expect(await readFile(join(dataDir, backupName), 'utf8')).toBe(original);
+});
+
+test('an older schemaVersion with no migration step refuses in one line naming the version', async () => {
+  await writeDataFile(dataDir, versionZeroFile);
+
+  const error = await refusal(openJsonStore({ dataDir, clock }));
+
+  expect(error.message).not.toContain('\n');
+  expect(error.message).toContain('schema 0');
+});
+
+test('an older schemaVersion whose own step is missing refuses, even when later steps exist', async () => {
+  await writeDataFile(dataDir, {
+    schemaVersion: -1,
+    workouts: [pushUps],
+    logs: [pushUpsEntry],
+    reminders: [],
+  });
+
+  const error = await refusal(
+    openJsonStore({ dataDir, clock, migrations: [renameLogsToEntries] }),
+  );
+
+  expect(error.message).toContain('schema -1');
 });
