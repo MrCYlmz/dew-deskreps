@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
-// Stored data, SPEC §3.1, with the limits of §3.3.
+// Stored data, SPEC §3.1, with the limits of §3.3. Every object and array is
+// `.readonly()`: parsing freezes it and its type is read-only, so the data the
+// repository hands out cannot change behind its back.
 
 export const DATA_SCHEMA_VERSION = 1;
 
@@ -67,19 +69,22 @@ export const ExerciseSchema = z
     ({ defaultTarget, maxTarget }) =>
       maxTarget === undefined || maxTarget >= defaultTarget,
     { path: ['maxTarget'], error: 'must not be below defaultTarget' },
-  );
+  )
+  .readonly();
 export type Exercise = z.infer<typeof ExerciseSchema>;
 
-export const LogEntrySchema = z.strictObject({
-  id: z.uuid(),
-  exerciseId: z.uuid(),
-  amount: boundedInteger(1, 10_000),
-  sets: boundedInteger(1, 100).optional(),
-  // Loading does not check that it lies in the past (§3.5).
-  at: TimestampSchema,
-  reminderId: z.uuid().optional(),
-  note: plainText(0, 500).optional(),
-});
+export const LogEntrySchema = z
+  .strictObject({
+    id: z.uuid(),
+    exerciseId: z.uuid(),
+    amount: boundedInteger(1, 10_000),
+    sets: boundedInteger(1, 100).optional(),
+    // Loading does not check that it lies in the past (§3.5).
+    at: TimestampSchema,
+    reminderId: z.uuid().optional(),
+    note: plainText(0, 500).optional(),
+  })
+  .readonly();
 export type LogEntry = z.infer<typeof LogEntrySchema>;
 
 export const ReminderStatusSchema = z.enum([
@@ -92,37 +97,41 @@ export const ReminderStatusSchema = z.enum([
 ]);
 export type ReminderStatus = z.infer<typeof ReminderStatusSchema>;
 
-export const SuggestionSchema = z.strictObject({
-  // May name an exercise deleted since (FR-15).
-  exerciseId: z.uuid(),
-  amount: boundedInteger(1, 10_000),
-  reason: plainText(1, 200),
-});
+export const SuggestionSchema = z
+  .strictObject({
+    // May name an exercise deleted since (FR-15).
+    exerciseId: z.uuid(),
+    amount: boundedInteger(1, 10_000),
+    reason: plainText(1, 200),
+  })
+  .readonly();
 export type Suggestion = z.infer<typeof SuggestionSchema>;
 
-export const ReminderSchema = z.strictObject({
-  id: z.uuid(),
-  scheduledFor: TimestampSchema,
-  fireTime: TimestampSchema,
-  firedAt: TimestampSchema.optional(),
-  status: ReminderStatusSchema,
-  deferredBecause: z.literal('meeting').optional(),
-  snoozedUntil: TimestampSchema.optional(),
-  snoozeCount: boundedInteger(0, 10_000),
-  nagCount: boundedInteger(0, 10),
-  missedAt: TimestampSchema.optional(),
-  skipReason: plainText(1, 100).optional(),
-  resolvedAt: TimestampSchema.optional(),
-  suggestion: SuggestionSchema.optional(),
-});
+export const ReminderSchema = z
+  .strictObject({
+    id: z.uuid(),
+    scheduledFor: TimestampSchema,
+    fireTime: TimestampSchema,
+    firedAt: TimestampSchema.optional(),
+    status: ReminderStatusSchema,
+    deferredBecause: z.literal('meeting').optional(),
+    snoozedUntil: TimestampSchema.optional(),
+    snoozeCount: boundedInteger(0, 10_000),
+    nagCount: boundedInteger(0, 10),
+    missedAt: TimestampSchema.optional(),
+    skipReason: plainText(1, 100).optional(),
+    resolvedAt: TimestampSchema.optional(),
+    suggestion: SuggestionSchema.optional(),
+  })
+  .readonly();
 export type Reminder = z.infer<typeof ReminderSchema>;
 
 export const DataFileSchema = z
   .strictObject({
     schemaVersion: z.literal(DATA_SCHEMA_VERSION),
-    exercises: z.array(ExerciseSchema).max(MAX_EXERCISES),
-    entries: z.array(LogEntrySchema).max(MAX_ENTRIES),
-    reminders: z.array(ReminderSchema).max(MAX_REMINDERS),
+    exercises: z.array(ExerciseSchema).max(MAX_EXERCISES).readonly(),
+    entries: z.array(LogEntrySchema).max(MAX_ENTRIES).readonly(),
+    reminders: z.array(ReminderSchema).max(MAX_REMINDERS).readonly(),
   })
   .superRefine((file, context) => {
     for (const list of ['exercises', 'entries', 'reminders'] as const) {
@@ -157,5 +166,6 @@ export const DataFileSchema = z
         });
       }
     });
-  });
+  })
+  .readonly();
 export type DataFile = z.infer<typeof DataFileSchema>;

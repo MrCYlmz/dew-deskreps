@@ -32,6 +32,10 @@ function unitOf(origin: string): string {
   return '';
 }
 
+// A key read from the file is cut to this many characters in a message, so
+// the message stays one short line.
+const MAX_KEY_LENGTH = 60;
+
 // The field by its dot-joined path, never its value (A57). An unknown key is
 // named by its own path.
 export function issuePath(issue: z.core.$ZodIssue): string {
@@ -39,5 +43,18 @@ export function issuePath(issue: z.core.$ZodIssue): string {
   if (issue.code === 'unrecognized_keys' && issue.keys[0] !== undefined) {
     path.push(issue.keys[0]);
   }
-  return path.join('.');
+  return path.map(printableKey).join('.');
+}
+
+// Control characters would reach the terminal or the journal, and a newline
+// would split the line, so they are written as \uXXXX escapes.
+function printableKey(key: string): string {
+  const escaped = key.replaceAll(
+    /\p{Cc}/gu,
+    (character) =>
+      `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+  return escaped.length > MAX_KEY_LENGTH
+    ? `${escaped.slice(0, MAX_KEY_LENGTH)}…`
+    : escaped;
 }

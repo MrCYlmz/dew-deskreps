@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { z } from 'zod';
@@ -52,7 +60,7 @@ const LEFTOVER_FILE = new RegExp(
   `^${escapeDots(DATA_FILE)}\\.(bak\\.\\d+|before-import-.*|before-migration-.*|invalid-.*)$`,
 );
 const SET_ASIDE_FILE = new RegExp(
-  `^${escapeDots(DATA_FILE)}\\.invalid-\\d{8}T\\d{6}Z$`,
+  `^${escapeDots(DATA_FILE)}\\.invalid-\\d{8}T\\d{6}Z(-\\d+)?$`,
 );
 
 function escapeDots(name: string): string {
@@ -84,14 +92,16 @@ export async function openJsonStore({
 }
 
 // SR-14: creates a missing folder, refuses one owned by another user and
-// tightens looser modes on the folder and the daemon's own files in it.
+// tightens looser modes on the folder and the daemon's own files in it. A
+// symlink in the folder is not the daemon's file: chmod would change its
+// target.
 async function claimDataDirectory(dataDir: string): Promise<void> {
   await mkdir(dataDir, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
   await claimPrivate(dataDir, await stat(dataDir), PRIVATE_DIRECTORY_MODE);
   for (const name of await readdir(dataDir)) {
     if (!name.startsWith(DATA_FILE)) continue;
     const path = join(dataDir, name);
-    const stats = await stat(path);
+    const stats = await lstat(path);
     if (stats.isFile()) await claimPrivate(path, stats, PRIVATE_FILE_MODE);
   }
 }
@@ -192,29 +202,43 @@ function describeIssue(error: z.ZodError): string {
 }
 
 // The invalid file is renamed, never overwritten, so the user can repair it;
-// only the newest set-aside files are kept (SR-18).
+// besides the file just set aside only the newest ones are kept (SR-18).
 async function setAside(
   dataDir: string,
   clock: Clock,
   reason: string,
 ): Promise<LoadRefusedError> {
-  const setAsideName = `${DATA_FILE}.invalid-${fileStamp(clock.now())}`;
+  const setAsideName = await freeSetAsideName(dataDir, clock.now());
   const setAsidePath = join(dataDir, setAsideName);
   await rename(join(dataDir, DATA_FILE), setAsidePath);
-  const stats = await stat(setAsidePath);
-  await claimPrivate(setAsidePath, stats, PRIVATE_FILE_MODE);
 
-  const setAsideFiles = (await readdir(dataDir))
-    .filter((name) => SET_ASIDE_FILE.test(name))
+  // Sorted by stamp, so after a clock set back the file just set aside would
+  // count as the oldest.
+  const olderFiles = (await readdir(dataDir))
+    .filter((name) => SET_ASIDE_FILE.test(name) && name !== setAsideName)
     .sort()
     .reverse();
-  for (const name of setAsideFiles.slice(SET_ASIDE_INVALID_FILES)) {
+  for (const name of olderFiles.slice(SET_ASIDE_INVALID_FILES - 1)) {
     await rm(join(dataDir, name));
   }
 
   return new LoadRefusedError(
     `${DATA_FILE} is invalid: ${reason}; it was moved to ${setAsidePath}; ${restoreHint(dataDir)}`,
   );
+}
+
+// A second set-aside within the same second gets a numbered name.
+async function freeSetAsideName(dataDir: string, now: Date): Promise<string> {
+  const stamped = `${DATA_FILE}.invalid-${fileStamp(now)}`;
+  for (let suffix = 1; ; suffix++) {
+    const name = suffix === 1 ? stamped : `${stamped}-${String(suffix)}`;
+    try {
+      await lstat(join(dataDir, name));
+    } catch (error) {
+      if (isErrorCode(error, 'ENOENT')) return name;
+      throw error;
+    }
+  }
 }
 
 function restoreHint(dataDir: string): string {
@@ -232,7 +256,8 @@ async function seedFirstRun(dataDir: string, clock: Clock): Promise<DataFile> {
   }
 
   const createdAt = clock.now().toISOString();
-  const seeded: DataFile = {
+  // Parsed, so it is frozen like loaded data.
+  const seeded = DataFileSchema.parse({
     schemaVersion: DATA_SCHEMA_VERSION,
     exercises: SEED_EXERCISES.map((seed) => ({
       id: randomUUID(),
@@ -244,7 +269,7 @@ async function seedFirstRun(dataDir: string, clock: Clock): Promise<DataFile> {
     })),
     entries: [],
     reminders: [],
-  };
+  });
   // Nothing to back up yet: the first daily backup comes with the next write
   // (A48).
   await writeDataFile(join(dataDir, DATA_FILE), seeded);

@@ -43,6 +43,16 @@ export async function writeFileAtomic(
   target: string,
   contents: string | Uint8Array,
 ): Promise<void> {
+  const temp = await writeTempFile(target, contents);
+  await moveIntoPlace(temp, target);
+}
+
+// Written and flushed next to `target`, to be moved over it with
+// `moveIntoPlace`.
+export async function writeTempFile(
+  target: string,
+  contents: string | Uint8Array,
+): Promise<string> {
   const temp = `${target}.tmp-${randomUUID()}`;
   const handle = await open(temp, 'wx', PRIVATE_FILE_MODE);
   try {
@@ -52,17 +62,36 @@ export async function writeFileAtomic(
     } finally {
       await handle.close();
     }
-    await rename(temp, target);
   } catch (error) {
-    // A temp file left behind is harmless; the write error is what counts.
-    await rm(temp, { force: true }).catch(() => undefined);
+    await removeTempFile(temp);
     throw error;
   }
-  await syncDirectory(dirname(target));
+  return temp;
+}
+
+export async function moveIntoPlace(
+  temp: string,
+  target: string,
+): Promise<void> {
+  try {
+    await rename(temp, target);
+  } catch (error) {
+    await removeTempFile(temp);
+    throw error;
+  }
+  // Once renamed, the file holds the new contents, so a failed flush of the
+  // folder does not undo the write. Storage has no logger yet; the warning
+  // for it comes with the daemon wiring (#25).
+  await syncDirectory(dirname(target)).catch(() => undefined);
+}
+
+// A temp file left behind is harmless; the write error is what counts.
+export async function removeTempFile(temp: string): Promise<void> {
+  await rm(temp, { force: true }).catch(() => undefined);
 }
 
 // Makes a rename in the folder survive a crash.
-export async function syncDirectory(directory: string): Promise<void> {
+async function syncDirectory(directory: string): Promise<void> {
   const handle = await open(directory, 'r');
   try {
     await handle.sync();
