@@ -356,6 +356,18 @@ describe('a snoozed reminder re-fires (AC 9, FR-10, FR-28)', () => {
     expect(stored?.snoozeCount).toBe(1);
   });
 
+  test('a re-fire clears snoozedUntil', async () => {
+    const app = await open();
+    await snoozedAt(app, minutesAfter(firstDue, 5));
+
+    await tickAt(app, minutesAfter(firstDue, 15));
+
+    const [stored] = (await app.stored()).reminders;
+    expect(stored).toBeDefined();
+    expect(stored?.snoozedUntil).toBeUndefined();
+    expect((await openReminder(app)).snoozedUntil).toBeUndefined();
+  });
+
   test('a re-fire creates no second reminder', async () => {
     const app = await open();
     await snoozedAt(app, minutesAfter(firstDue, 5));

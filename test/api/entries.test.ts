@@ -675,6 +675,38 @@ describe('a reminder open, no reminderId (AC 15, FR-6, A21)', () => {
     expect(state.nextDueAt).toBeNull();
     expect((await app.stored()).entries).toEqual(body.entries);
   });
+
+  test('of entries before and after the fire time, only those at or after it get its reminderId', async () => {
+    const app = await open();
+    const now = minutesAfter(firstDue, 10);
+    const fired = await withPending(app, now);
+
+    const body = await logged(app, {
+      entries: [
+        {
+          exerciseId: pushUps.id,
+          amount: 10,
+          at: new Date(firstDue.getTime() - 1000).toISOString(),
+        },
+        { exerciseId: pullUps.id, amount: 6, at: fired.fireTime },
+        {
+          exerciseId: pushUps.id,
+          amount: 12,
+          at: minutesAfter(firstDue, 5).toISOString(),
+        },
+      ],
+    });
+
+    expect(body.reminder?.id).toBe(fired.id);
+    expect(body.reminder?.status).toBe('done');
+    expect(body.entries.map(({ reminderId }) => reminderId)).toEqual([
+      undefined,
+      fired.id,
+      fired.id,
+    ]);
+    expect((await app.stored()).entries).toEqual(body.entries);
+    expect(await nextDue(app)).toBe(minutesAfter(now, 60).getTime());
+  });
 });
 
 describe('with a reminderId (AC 16, FR-28, A22)', () => {
@@ -818,6 +850,160 @@ describe('with a reminderId (AC 16, FR-28, A22)', () => {
         409,
         'reminder_not_open',
       );
+      expect(await app.storedText()).toBe(before);
+    },
+  );
+});
+
+// AC 21: a request with several problems is answered for the first in the
+// order path id, body schema, reminder exists, reminder state, unknown
+// exercise, archived exercise, then the `at` checks.
+describe('a request with several problems (AC 21, check order)', () => {
+  const unknownReminderId = '6f1c2b8e-3d4a-4e5f-8a9b-0c1d2e3f4a5b';
+  const closed = missedReminder({
+    status: 'done',
+    resolvedAt: '2026-11-18T15:30:00.000Z',
+  });
+  const missed = missedReminder();
+  const beforeMissedFire = '2026-11-18T14:59:00.000Z';
+  const future = minutesAfter(sessionStart, 1).toISOString();
+
+  test.each([
+    [
+      'a bad body before an unknown reminder',
+      {
+        entries: [{ exerciseId: pushUps.id, amount: 0 }],
+        reminderId: unknownReminderId,
+      },
+      400,
+      'invalid_request',
+    ],
+    [
+      'a bad body before an unknown exercise',
+      {
+        entries: [
+          { exerciseId: unknownExerciseId, amount: 6 },
+          { exerciseId: pushUps.id, amount: 0 },
+        ],
+      },
+      400,
+      'invalid_request',
+    ],
+    [
+      'an unknown reminder before an unknown exercise',
+      {
+        entries: [{ exerciseId: unknownExerciseId, amount: 6 }],
+        reminderId: unknownReminderId,
+      },
+      404,
+      'not_found',
+    ],
+    [
+      'an unknown reminder before an archived exercise',
+      {
+        entries: [{ exerciseId: archived.id, amount: 6 }],
+        reminderId: unknownReminderId,
+      },
+      404,
+      'not_found',
+    ],
+    [
+      'a closed reminder before an unknown exercise',
+      {
+        entries: [{ exerciseId: unknownExerciseId, amount: 6 }],
+        reminderId: closed.id,
+      },
+      409,
+      'reminder_not_open',
+    ],
+    [
+      'a closed reminder before an archived exercise',
+      {
+        entries: [{ exerciseId: archived.id, amount: 6 }],
+        reminderId: closed.id,
+      },
+      409,
+      'reminder_not_open',
+    ],
+    [
+      'a closed reminder before an at before its fire time',
+      {
+        entries: [{ exerciseId: pullUps.id, amount: 6, at: beforeMissedFire }],
+        reminderId: closed.id,
+      },
+      409,
+      'reminder_not_open',
+    ],
+    [
+      'an unknown exercise before an archived one',
+      {
+        entries: [
+          { exerciseId: archived.id, amount: 6 },
+          { exerciseId: unknownExerciseId, amount: 6 },
+        ],
+      },
+      400,
+      'unknown_exercise',
+    ],
+    [
+      'an unknown exercise before an at in the future',
+      {
+        entries: [
+          { exerciseId: pushUps.id, amount: 6, at: future },
+          { exerciseId: unknownExerciseId, amount: 6 },
+        ],
+      },
+      400,
+      'unknown_exercise',
+    ],
+    [
+      'an unknown exercise before an at before the reminder’s fire time',
+      {
+        entries: [
+          { exerciseId: pushUps.id, amount: 6, at: beforeMissedFire },
+          { exerciseId: unknownExerciseId, amount: 6 },
+        ],
+        reminderId: missed.id,
+      },
+      400,
+      'unknown_exercise',
+    ],
+    [
+      'an archived exercise before an at in the future',
+      {
+        entries: [
+          { exerciseId: pushUps.id, amount: 6, at: future },
+          { exerciseId: archived.id, amount: 6 },
+        ],
+      },
+      409,
+      'exercise_archived',
+    ],
+    [
+      'an archived exercise before an at before the reminder’s fire time',
+      {
+        entries: [
+          { exerciseId: pushUps.id, amount: 6, at: beforeMissedFire },
+          { exerciseId: archived.id, amount: 6 },
+        ],
+        reminderId: missed.id,
+      },
+      409,
+      'exercise_archived',
+    ],
+  ] as const)(
+    '%s answers %i %s and changes nothing',
+    async (_name, body, status, code) => {
+      const app = await open({
+        data: dataFile({
+          exercises: [pushUps, pullUps, archived, disabled],
+          reminders: [closed, missed],
+        }),
+      });
+      const before = await app.storedText();
+
+      await expectError(await logEntries(app, body), status, code);
+
       expect(await app.storedText()).toBe(before);
     },
   );

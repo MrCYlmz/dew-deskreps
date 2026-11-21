@@ -669,6 +669,130 @@ describe('request bodies (AC 21, SPEC §7)', () => {
   );
 });
 
+// AC 21: a request with several problems is answered for the first in the
+// order path id, body schema, reminder exists, reminder state, then the
+// exercise and suggestion checks.
+describe('a request with several problems (AC 21, check order)', () => {
+  const dips = exercise({
+    name: 'Dips',
+    active: false,
+    createdAt: '2026-11-03T08:00:00.000Z',
+  });
+  const closedAt = {
+    status: 'done',
+    resolvedAt: '2026-11-18T15:30:00.000Z',
+  } as const;
+
+  async function expectAnswered(
+    app: TestApp,
+    path: string,
+    body: unknown,
+    status: number,
+    code: 'invalid_request' | 'reminder_not_open',
+  ): Promise<void> {
+    const before = await app.storedText();
+
+    await expectError(await post(app, path, body), status, code);
+
+    expect(await app.storedText()).toBe(before);
+  }
+
+  test.each(['done', 'snooze', 'skip'])(
+    '%s: a bad body before an unknown reminder answers 400 invalid_request',
+    async (action) => {
+      const app = await open();
+
+      await expectAnswered(
+        app,
+        `/api/reminders/1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b/${action}`,
+        { extra: true },
+        400,
+        'invalid_request',
+      );
+    },
+  );
+
+  test.each(['done', 'snooze', 'skip'])(
+    '%s: a bad body before a closed reminder answers 400 invalid_request',
+    async (action) => {
+      const closed = missedReminder(closedAt);
+      const app = await open({
+        data: dataFile({ exercises: [pushUps, pullUps], reminders: [closed] }),
+      });
+
+      await expectAnswered(
+        app,
+        `/api/reminders/${closed.id}/${action}`,
+        { extra: true },
+        400,
+        'invalid_request',
+      );
+    },
+  );
+
+  test('done: a closed reminder with no suggestion answers 409 reminder_not_open', async () => {
+    const closed = reminder({
+      scheduledFor: '2026-11-18T15:00:00.000Z',
+      fireTime: '2026-11-18T15:00:00.000Z',
+      ...closedAt,
+    });
+    const app = await open({
+      data: dataFile({ exercises: [pushUps, pullUps], reminders: [closed] }),
+    });
+
+    await expectAnswered(
+      app,
+      `/api/reminders/${closed.id}/done`,
+      {},
+      409,
+      'reminder_not_open',
+    );
+  });
+
+  test('done: a closed reminder whose suggested exercise was deleted answers 409 reminder_not_open', async () => {
+    const closed = missedReminder({
+      ...closedAt,
+      suggestion: {
+        exerciseId: '9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d',
+        amount: 6,
+        reason: 'Earlier suggestion.',
+      },
+    });
+    const app = await open({
+      data: dataFile({ exercises: [pushUps, pullUps], reminders: [closed] }),
+    });
+
+    await expectAnswered(
+      app,
+      `/api/reminders/${closed.id}/done`,
+      {},
+      409,
+      'reminder_not_open',
+    );
+  });
+
+  test('done: a closed reminder whose suggested exercise is archived answers 409 reminder_not_open', async () => {
+    const closed = missedReminder({
+      ...closedAt,
+      suggestion: { exerciseId: dips.id, amount: 6, reason: 'Dips.' },
+    });
+    const app = await open({
+      data: dataFile({
+        exercises: [pushUps, pullUps, dips],
+        reminders: [closed],
+      }),
+    });
+
+    await expectAnswered(
+      app,
+      `/api/reminders/${closed.id}/done`,
+      {},
+      409,
+      'reminder_not_open',
+    );
+  });
+});
+
 describe('a route write that fails (AC 21, SPEC §3.5)', () => {
   test.skipIf(process.getuid?.() === 0)(
     'answers 500 storage_error with a fixed message holding no path, and nothing changes',

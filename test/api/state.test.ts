@@ -213,6 +213,42 @@ describe('placeholder suggestion (AC 20, A56)', () => {
     expect(suggestion?.exerciseId).toBe(plank.id);
   });
 
+  test('when the latest reminder has no suggestion, continues from the latest one that has', async () => {
+    const unsuggested = reminder({
+      scheduledFor: '2026-11-18T12:00:00.000Z',
+      fireTime: '2026-11-18T12:00:00.000Z',
+      status: 'done',
+      resolvedAt: '2026-11-18T12:05:00.000Z',
+    });
+
+    const suggestion = await suggestionFor(
+      [pushUps, pullUps, plank],
+      [
+        suggested(pullUps.id, '2026-11-18T11:00:00.000Z'),
+        unsuggested,
+        suggested(pushUps.id, '2026-11-18T10:00:00.000Z'),
+      ],
+    );
+
+    expect(suggestion?.exerciseId).toBe(plank.id);
+  });
+
+  test('with only reminders that have no suggestion, the first candidate', async () => {
+    const unsuggested = reminder({
+      scheduledFor: '2026-11-18T12:00:00.000Z',
+      fireTime: '2026-11-18T12:00:00.000Z',
+      status: 'skipped',
+      resolvedAt: '2026-11-18T12:05:00.000Z',
+    });
+
+    const suggestion = await suggestionFor(
+      [pullUps, pushUps, plank],
+      [unsuggested],
+    );
+
+    expect(suggestion?.exerciseId).toBe(pushUps.id);
+  });
+
   test('skips exercises that are not candidates', async () => {
     const suggestion = await suggestionFor(
       [pushUps, { ...pullUps, disabled: true }, plank],
