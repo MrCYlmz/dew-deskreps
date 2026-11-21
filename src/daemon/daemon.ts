@@ -22,8 +22,7 @@ export interface BindOptions {
   port: number;
   staticRoot?: string;
   config: () => Config;
-  // Left out where internal errors need not be logged.
-  logger?: Logger;
+  logger: Logger;
 }
 
 export interface DaemonOptions extends BindOptions, Services {}
@@ -89,7 +88,7 @@ export async function bindDaemon(options: BindOptions): Promise<BoundDaemon> {
         repository: services.repository,
         reminders: services.reminders,
         config: options.config,
-        ...(options.logger !== undefined && { logger: options.logger }),
+        logger: options.logger,
       });
       loaded.resolve(app);
     },

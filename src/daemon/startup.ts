@@ -5,7 +5,11 @@ import { escapeControlCharacters } from '../domain/issues.js';
 import type { Clock, Logger, Repository } from '../domain/ports.js';
 import { loadConfig, saveConfig } from '../storage/config-store.js';
 import { LoadRefusedError } from '../storage/errors.js';
-import { claimDirectory, isErrorCode } from '../storage/files.js';
+import {
+  claimDirectory,
+  isErrorCode,
+  statIfPresent,
+} from '../storage/files.js';
 import { openJsonStore } from '../storage/json-store.js';
 import { bindDaemon, type BoundDaemon } from './daemon.js';
 import { releaseLock, takeLock } from './lock.js';
@@ -104,6 +108,19 @@ async function run(
   // What a failed start must undo.
   const taken: { lock: boolean; daemon?: BoundDaemon } = { lock: false };
 
+  // Checked here, so a dev run before a build gets one line in the log, not
+  // the static handler's console warning.
+  async function builtUi(
+    staticRoot: string | undefined,
+  ): Promise<string | undefined> {
+    if (staticRoot === undefined) return undefined;
+    if ((await statIfPresent(staticRoot)) !== undefined) return staticRoot;
+    logger.warn(
+      `the built UI is missing at ${staticRoot}; run npm run build to serve it`,
+    );
+    return undefined;
+  }
+
   // SPEC §3.5 startup order (A47): nothing in the data folder is written
   // before the bind.
   async function start(): Promise<Started> {
@@ -119,14 +136,13 @@ async function run(
     });
     taken.lock = true;
 
+    const staticRoot = await builtUi(paths.staticRoot);
     const port = listenPort ?? config.port;
     let daemon: BoundDaemon;
     try {
       daemon = await bindDaemon({
         port,
-        ...(paths.staticRoot !== undefined && {
-          staticRoot: paths.staticRoot,
-        }),
+        ...(staticRoot !== undefined && { staticRoot }),
         config: () => config,
         logger,
       });

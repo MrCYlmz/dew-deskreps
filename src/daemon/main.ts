@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 
-import { systemClock } from './clock.js';
+import { createSystemClock, wallClock } from './clock.js';
 import { createFileLogger } from './logger.js';
 import { daemonPaths } from './paths.js';
 import { runDaemon } from './startup.js';
@@ -10,7 +10,7 @@ import { runDaemon } from './startup.js';
 const WEB_DIST = resolve(import.meta.dirname, '../../web/dist');
 
 const paths = daemonPaths(homedir(), process.env);
-const logger = createFileLogger({ file: paths.logFile, clock: systemClock });
+const logger = createFileLogger({ file: paths.logFile, clock: wallClock });
 
 const { exited } = runDaemon({
   paths: {
@@ -21,7 +21,7 @@ const { exited } = runDaemon({
     procDir: '/proc',
     staticRoot: WEB_DIST,
   },
-  clock: systemClock,
+  clock: createSystemClock(logger),
   logger,
   process,
 });

@@ -1,4 +1,10 @@
-import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  renameSync,
+  statSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 
 import { LOG_FILES, LOG_ROTATE_BYTES } from '../config.js';
@@ -12,7 +18,7 @@ import {
 
 export interface FileLoggerOptions {
   file: string;
-  clock: Clock;
+  clock: Pick<Clock, 'now'>;
   maxBytes?: number;
 }
 
@@ -26,6 +32,8 @@ export function createFileLogger({
   clock,
   maxBytes = LOG_ROTATE_BYTES,
 }: FileLoggerOptions): Logger {
+  let claimed = false;
+
   function write(level: Level, message: string): void {
     // A57: one event stays one line, whatever the message holds.
     const line = `${clock.now().toISOString()} ${level} ${escapeControlCharacters(message)}\n`;
@@ -34,6 +42,11 @@ export function createFileLogger({
         recursive: true,
         mode: PRIVATE_DIRECTORY_MODE,
       });
+      // SR-14: loose modes are fixed once, on the first write.
+      if (!claimed) {
+        tightenLogFiles(file);
+        claimed = true;
+      }
       if (sizeOf(file) >= maxBytes) rotate(file);
       appendFileSync(file, line, { mode: PRIVATE_FILE_MODE });
     } catch {
@@ -61,6 +74,19 @@ function sizeOf(file: string): number {
   } catch (error) {
     if (isErrorCode(error, 'ENOENT')) return 0;
     throw error;
+  }
+}
+
+function tightenLogFiles(file: string): void {
+  for (let generation = 0; generation < LOG_FILES; generation++) {
+    const path = generation === 0 ? file : `${file}.${String(generation)}`;
+    try {
+      if ((statSync(path).mode & 0o077) !== 0) {
+        chmodSync(path, PRIVATE_FILE_MODE);
+      }
+    } catch (error) {
+      if (!isErrorCode(error, 'ENOENT')) throw error;
+    }
   }
 }
 
