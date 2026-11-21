@@ -161,14 +161,17 @@ async function run(
 
     if (missing) await saveConfig(paths.configDir, config);
     const repository = await openJsonStore({ dataDir: paths.dataDir, clock });
+    const startedAt = clock.now();
     const events = createEventHub({ clock });
     const reminders = createReminderService({
       repository,
       clock,
       config: () => config,
-      startedAt: clock.now(),
+      startedAt,
       events,
     });
+    // FR-27: before a held request is answered and before the first tick.
+    await reminders.markOpenRemindersMissed(startedAt);
     daemon.serve({ repository, reminders, events });
     const stopScheduler = startScheduler({ clock, reminders, logger });
     logger.info(`listening on http://127.0.0.1:${String(daemon.port)}`);
