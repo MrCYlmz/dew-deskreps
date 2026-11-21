@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 
 import { createApp } from '../api/app.js';
-import type { Clock } from './clock.js';
+import type { Clock } from '../domain/ports.js';
 
 // The API holds the user's data: never reachable from other machines.
 const HOSTNAME = '127.0.0.1';

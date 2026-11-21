@@ -1,0 +1,101 @@
+import { z } from 'zod';
+
+import { plainText } from './domain/types.js';
+
+// SPEC §3.2. Every default is a named constant here.
+export const DEFAULT_INTERVAL_MINUTES = 60;
+export const DEFAULT_SNOOZE_MINUTES = 10;
+export const DEFAULT_NAG_REPEAT_MINUTES = 5;
+export const DEFAULT_MAX_NAGS = 3;
+export const DEFAULT_STREAK_MIN_REMINDERS = 3;
+export const DEFAULT_SKIP_REASONS = ['tired', 'busy', 'injury', 'meeting'];
+export const DEFAULT_SOUND_ENABLED = true;
+export const DEFAULT_SOUND_VOLUME = 0.8;
+export const DEFAULT_MEETING_RESUME_DELAY_MINUTES = 2;
+export const DEFAULT_MIC_ENABLED = true;
+export const DEFAULT_MIC_POLL_SECONDS = 30;
+export const DEFAULT_MIC_RELEASE_MINUTES = 2;
+export const DEFAULT_MIC_STUCK_WARNING_MINUTES = 180;
+export const DEFAULT_MIC_PROCESS_NAMES = [
+  'chrome',
+  'chromium',
+  'firefox',
+  'msedge',
+];
+export const DEFAULT_PORT = 4777;
+
+// Fixed values of SPEC §3.3, not settings.
+export const DAILY_BACKUPS = 7;
+export const SET_ASIDE_INVALID_FILES = 5;
+
+// Dot paths of keys a later version removed or renamed: dropped on load so an
+// upgrade never refuses the start (A44).
+export const RETIRED_CONFIG_KEYS: readonly string[] = [];
+
+function boundedInteger(min: number, max: number) {
+  const range = `must be between ${String(min)} and ${String(max)}`;
+  return z
+    .number()
+    .int({ error: 'must be a whole number' })
+    .min(min, { error: range })
+    .max(max, { error: range });
+}
+
+const SoundFileSchema = plainText(1, 4096).regex(/^\/.*\.(oga|ogg|wav)$/, {
+  error: 'must be an absolute path ending in .oga, .ogg or .wav',
+});
+
+export const MeetingConfigSchema = z.strictObject({
+  resumeDelayMinutes: boundedInteger(0, 30),
+  mic: z.strictObject({
+    enabled: z.boolean(),
+    pollSeconds: boundedInteger(5, 300),
+    releaseMinutes: boundedInteger(0, 30),
+    stuckWarningMinutes: boundedInteger(30, 1440),
+    processNames: z.array(plainText(1, 64)).min(1).max(20),
+  }),
+});
+export type MeetingConfig = z.infer<typeof MeetingConfigSchema>;
+
+// The whole config, nothing filled in: what a save must provide (§7).
+export const ConfigSchema = z.strictObject({
+  intervalMinutes: boundedInteger(5, 480),
+  snoozeMinutes: boundedInteger(1, 120),
+  nagRepeatMinutes: boundedInteger(1, 60),
+  maxNags: boundedInteger(0, 10),
+  streakMinReminders: boundedInteger(1, 24),
+  skipReasons: z.array(plainText(1, 40)).max(10),
+  sound: z.strictObject({
+    enabled: z.boolean(),
+    file: SoundFileSchema.optional(),
+    nagFile: SoundFileSchema.optional(),
+    volume: z
+      .number()
+      .min(0, { error: 'must be between 0 and 1' })
+      .max(1, { error: 'must be between 0 and 1' }),
+  }),
+  meetings: MeetingConfigSchema,
+  port: boundedInteger(1024, 65535),
+});
+export type Config = z.infer<typeof ConfigSchema>;
+
+export const DEFAULT_CONFIG: Config = {
+  intervalMinutes: DEFAULT_INTERVAL_MINUTES,
+  snoozeMinutes: DEFAULT_SNOOZE_MINUTES,
+  nagRepeatMinutes: DEFAULT_NAG_REPEAT_MINUTES,
+  maxNags: DEFAULT_MAX_NAGS,
+  streakMinReminders: DEFAULT_STREAK_MIN_REMINDERS,
+  skipReasons: DEFAULT_SKIP_REASONS,
+  sound: { enabled: DEFAULT_SOUND_ENABLED, volume: DEFAULT_SOUND_VOLUME },
+  meetings: {
+    resumeDelayMinutes: DEFAULT_MEETING_RESUME_DELAY_MINUTES,
+    mic: {
+      enabled: DEFAULT_MIC_ENABLED,
+      pollSeconds: DEFAULT_MIC_POLL_SECONDS,
+      releaseMinutes: DEFAULT_MIC_RELEASE_MINUTES,
+      stuckWarningMinutes: DEFAULT_MIC_STUCK_WARNING_MINUTES,
+      processNames: DEFAULT_MIC_PROCESS_NAMES,
+    },
+  },
+  port: DEFAULT_PORT,
+};
