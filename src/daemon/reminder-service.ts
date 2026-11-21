@@ -3,10 +3,11 @@ import { randomUUID } from 'node:crypto';
 import type { Config } from '../config.js';
 import {
   historyPage,
+  localDateOf,
   type HistoryPage,
   type HistoryWindow,
 } from '../domain/history.js';
-import type { Clock, Repository } from '../domain/ports.js';
+import type { Clock, LiveUpdates, Repository } from '../domain/ports.js';
 import {
   canResolve,
   canSnooze,
@@ -103,6 +104,8 @@ export interface ReminderServiceOptions {
   // Read on use, so a changed config applies from its next use (FR-25).
   config: () => Config;
   startedAt: Date;
+  // Every change is published here once written (SPEC §7 Events).
+  events: LiveUpdates;
 }
 
 // FR-28: the values a reminder fired with stay with it until it closes.
@@ -113,6 +116,7 @@ export function createReminderService({
   clock,
   config,
   startedAt,
+  events,
 }: ReminderServiceOptions): ReminderService {
   // The state SPEC §3.4 keeps in memory only.
   let intervalStart = startedAt;
@@ -123,6 +127,10 @@ export function createReminderService({
   let writeFailed = false;
   let reminderLimitHit = false;
   let queue: Promise<unknown> = Promise.resolve();
+  // A43: the suggestion depends on the day, so the first tick of a new local
+  // day sends the state even when nothing else changed.
+  let tickDay = localDateOf(startedAt.toISOString());
+  let newDay = false;
 
   function current(): DataFile {
     return unwritten ?? repository.data();
@@ -130,11 +138,38 @@ export function createReminderService({
 
   // Every change runs here, one at a time, and decides on the data the one
   // before left: of two requests resolving the same reminder, the second
-  // finds it closed.
+  // finds it closed. Whatever it changed in the state, a refused request's
+  // storage_write_failed included, goes out before it resolves.
   function serialized<T>(step: () => Promise<T>): Promise<T> {
-    const result = queue.then(step);
+    const result = queue.then(async () => {
+      const before = stateKey();
+      try {
+        return await step();
+      } finally {
+        if (newDay || stateKey() !== before) events.stateChanged();
+        newDay = false;
+      }
+    });
     queue = result.catch(() => undefined);
     return result;
+  }
+
+  function stateKey(): string {
+    return JSON.stringify(currentState());
+  }
+
+  // A53: an exercise's hasEntries changes with its first entry.
+  function publishEntries(
+    data: DataFile,
+    added: readonly LogEntry[],
+    resolvedReminder: boolean,
+  ): void {
+    if (resolvedReminder) events.changed('reminders');
+    events.changed('entries');
+    const logged = new Set(data.entries.map(({ exerciseId }) => exerciseId));
+    if (added.some(({ exerciseId }) => !logged.has(exerciseId))) {
+      events.changed('exercises');
+    }
   }
 
   // All writes pass through `serialized`, so `next` was built from the data
@@ -260,6 +295,24 @@ export function createReminderService({
     }
   }
 
+  function currentState(): ReminderState {
+    const data = current();
+    const openReminder = openReminderOf(data.reminders);
+    const limited = limitStands(data);
+    return {
+      startedAt,
+      openReminder,
+      // §7, A49: no next due time while a reminder is open or the limit
+      // stands.
+      nextDueAt: openReminder === undefined && !limited ? dueAt() : undefined,
+      suggestion: placeholderSuggestion(data.exercises, data.reminders),
+      warnings: [
+        ...(limited ? (['data_limit_reached'] as const) : []),
+        ...(writeFailed ? (['storage_write_failed'] as const) : []),
+      ],
+    };
+  }
+
   function window(filter: HistoryWindow): HistoryWindow {
     const { from, to } = filter;
     if (from !== undefined && to !== undefined && from > to) {
@@ -275,6 +328,11 @@ export function createReminderService({
     tick: () =>
       serialized(async () => {
         const now = clock.now();
+        const day = localDateOf(now.toISOString());
+        if (day !== tickDay) {
+          tickDay = day;
+          newDay = true;
+        }
         const data = current();
         const open = openReminderOf(data.reminders);
         if (open !== undefined) {
@@ -284,6 +342,7 @@ export function createReminderService({
             Date.parse(open.snoozedUntil) <= now.getTime()
           ) {
             await writeTransition(withReminder(data, refired(open, now)));
+            events.changed('reminders');
           }
           return;
         }
@@ -314,25 +373,10 @@ export function createReminderService({
           ...data,
           reminders: [...data.reminders, created],
         });
+        events.changed('reminders');
       }),
 
-    state() {
-      const data = current();
-      const openReminder = openReminderOf(data.reminders);
-      const limited = limitStands(data);
-      return {
-        startedAt,
-        openReminder,
-        // §7, A49: no next due time while a reminder is open or the limit
-        // stands.
-        nextDueAt: openReminder === undefined && !limited ? dueAt() : undefined,
-        suggestion: placeholderSuggestion(data.exercises, data.reminders),
-        warnings: [
-          ...(limited ? (['data_limit_reached'] as const) : []),
-          ...(writeFailed ? (['storage_write_failed'] as const) : []),
-        ],
-      };
-    },
+    state: currentState,
 
     entries(filter) {
       const { exerciseId } = filter;
@@ -395,6 +439,7 @@ export function createReminderService({
           entries: [...data.entries, entry],
         });
         followEntries(data, reminder, [now.getTime()], now);
+        publishEntries(data, [entry], true);
         return { reminder: resolved, entries: [entry] };
       }),
 
@@ -420,6 +465,7 @@ export function createReminderService({
           ).toISOString(),
         };
         await writeRequest(withReminder(data, snoozed));
+        events.changed('reminders');
         return snoozed;
       }),
 
@@ -435,6 +481,7 @@ export function createReminderService({
         };
         await writeRequest(withReminder(data, skipped));
         if (isOpen(reminder)) closedOpenReminder(now);
+        events.changed('reminders');
         return skipped;
       }),
 
@@ -504,6 +551,7 @@ export function createReminderService({
           timed.map(({ time }) => time),
           now,
         );
+        publishEntries(data, entries, resolved !== undefined);
         return { entries, reminder: resolved };
       }),
   };

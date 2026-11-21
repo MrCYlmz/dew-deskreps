@@ -23,3 +23,19 @@ export interface Logger {
   warn(message: string): void;
   error(message: string): void;
 }
+
+export type ChangeKind = 'exercises' | 'entries' | 'reminders' | 'config';
+
+// Live updates to every open tab (SPEC §7 Events, FR-9).
+export interface LiveUpdates {
+  // True while any client holds the event stream open.
+  hasClients(): boolean;
+  // The notification body was clicked (FR-9).
+  openLogForm(reminderId: string): void;
+  // Sets no_tab_connected, for a body click with no tab connected (A31).
+  warnNoTab(): void;
+  // The GET /api/state body changed: every client gets it again.
+  stateChanged(): void;
+  // Stored data of that kind changed: every client refetches it.
+  changed(kind: ChangeKind): void;
+}

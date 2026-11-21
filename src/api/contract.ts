@@ -346,3 +346,35 @@ export const SkipResponseSchema = z.strictObject({
   reminder: ReminderSchema,
 });
 export type SkipResponse = z.infer<typeof SkipResponseSchema>;
+
+// GET /api/events: the data of each Server-Sent Event, by event name (SR-6).
+
+// `state`: the GET /api/state body.
+export const StateEventSchema = StateResponseSchema;
+export type StateEvent = z.infer<typeof StateEventSchema>;
+
+// `changed`: the UI refetches what it shows of that kind.
+export const ChangedEventSchema = z.strictObject({
+  kind: z.enum(['exercises', 'entries', 'reminders', 'config']),
+});
+export type ChangedEvent = z.infer<typeof ChangedEventSchema>;
+
+// `openLogForm`: every connected tab opens the log form for that reminder
+// (FR-9).
+export const OpenLogFormEventSchema = z.strictObject({
+  reminderId: z.uuid(),
+});
+export type OpenLogFormEvent = z.infer<typeof OpenLogFormEventSchema>;
+
+// The name each event is sent under in its `event:` field.
+export const EventNameSchema = z.enum(['state', 'changed', 'openLogForm']);
+export type EventName = z.infer<typeof EventNameSchema>;
+
+export const EventDataSchemas = {
+  state: StateEventSchema,
+  changed: ChangedEventSchema,
+  openLogForm: OpenLogFormEventSchema,
+} satisfies Record<EventName, z.ZodType>;
+export type EventData = {
+  [Name in EventName]: z.infer<(typeof EventDataSchemas)[Name]>;
+};
