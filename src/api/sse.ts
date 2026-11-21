@@ -6,7 +6,13 @@ import {
   NO_TAB_GRACE_MS,
   SSE_HEARTBEAT_MS,
 } from '../config.js';
-import type { ChangeKind, Clock, LiveUpdates } from '../domain/ports.js';
+import type {
+  ChangeKind,
+  Clock,
+  LiveUpdates,
+  Logger,
+} from '../domain/ports.js';
+import { describeForLog } from '../storage/errors.js';
 import type { EventData, EventName, StateResponse } from './contract.js';
 import { errorResponse } from './errors.js';
 
@@ -22,15 +28,20 @@ export interface EventHub extends LiveUpdates {
   warnings(): NoTabWarning[];
   // Answers GET /api/events once the security baseline has passed it.
   connect(c: Context): Response;
+  // For the clean stop: ends every open stream and stops the hub's timers,
+  // so the server can close while tabs are connected.
+  close(): void;
 }
 
 export interface EventHubOptions {
   clock: Clock;
+  logger: Logger;
 }
 
 // Created when the daemon starts: the no-tab grace period counts from then.
-export function createEventHub({ clock }: EventHubOptions): EventHub {
-  const clients = new Set<SSEStreamingApi>();
+export function createEventHub({ clock, logger }: EventHubOptions): EventHub {
+  // Each client with the function that ends its stream.
+  const clients = new Map<SSEStreamingApi, () => void>();
   let readState: (() => StateResponse) | undefined;
   let tabConnected = false;
   let warnedNoTab = false;
@@ -51,7 +62,9 @@ export function createEventHub({ clock }: EventHubOptions): EventHub {
     client
       .writeSSE({ event: name, data: JSON.stringify(data) })
       .catch((error: unknown) => {
-        console.error(`Sending the ${name} event failed`, error);
+        logger.error(
+          `sending the ${name} event failed: ${describeForLog(error)}`,
+        );
       });
   }
 
@@ -59,7 +72,7 @@ export function createEventHub({ clock }: EventHubOptions): EventHub {
     name: Name,
     data: EventData[Name],
   ): void {
-    for (const client of clients) send(client, name, data);
+    for (const client of clients.keys()) send(client, name, data);
   }
 
   function broadcastState(): void {
@@ -104,18 +117,20 @@ export function createEventHub({ clock }: EventHubOptions): EventHub {
       // The callback runs up to its first await before the response is
       // returned, so the slot is taken at once.
       return streamSSE(c, async (client) => {
-        clients.add(client);
         tabConnected = true;
         const stopPing = clock.every(SSE_HEARTBEAT_MS, async () => {
           // A comment line, which EventSource ignores (§3.3).
           await client.write(': ping\n\n');
         });
-        const closed = new Promise<void>((resolve) => {
-          client.onAbort(() => {
+        // Returning from this callback ends the stream.
+        const ended = new Promise<void>((resolve) => {
+          const end = () => {
             clients.delete(client);
             stopPing();
             resolve();
-          });
+          };
+          clients.set(client, end);
+          client.onAbort(end);
         });
 
         if (warnedNoTab) {
@@ -124,8 +139,13 @@ export function createEventHub({ clock }: EventHubOptions): EventHub {
         } else if (readState !== undefined) {
           send(client, 'state', readState());
         }
-        await closed;
+        await ended;
       });
+    },
+
+    close() {
+      stopGracePeriod();
+      for (const end of [...clients.values()]) end();
     },
   };
 }
