@@ -366,16 +366,18 @@ export function createReminderService({
     for (const listener of resumedListeners) listener();
   }
 
-  async function markMissed(at: Date): Promise<void> {
+  // Resolves to whether any reminder was marked.
+  async function markMissed(at: Date): Promise<boolean> {
     const data = current();
     firedWith = undefined;
-    if (!data.reminders.some(isOpen)) return;
+    if (!data.reminders.some(isOpen)) return false;
     await writeTransition({
       ...data,
       reminders: data.reminders.map((reminder) =>
         isOpen(reminder) ? missed(reminder, at) : reminder,
       ),
     });
+    return true;
   }
 
   // One scheduler step: each reminder takes at most one step (§4.1 timing).
@@ -389,7 +391,10 @@ export function createReminderService({
       // FR-4: nothing fires while paused; reaching `until` resumes.
       if (now < pausedUntil) return;
       const next = resumedData(current(), now);
-      if (next !== undefined) await writeTransition(next);
+      if (next !== undefined) {
+        await writeTransition(next);
+        events.changed('reminders');
+      }
       resumed(now);
       return;
     }
@@ -443,7 +448,7 @@ export function createReminderService({
         // FR-5, A6, A26: a long sleep is handled like a restart; the pause
         // ends without the resume steps.
         pausedUntil = undefined;
-        await markMissed(now);
+        if (await markMissed(now)) events.changed('reminders');
         closedOpenReminder(now);
       }),
 
@@ -644,7 +649,10 @@ export function createReminderService({
         }
         const now = clock.now();
         const next = resumedData(current(), now);
-        if (next !== undefined) await writeRequest(next);
+        if (next !== undefined) {
+          await writeRequest(next);
+          events.changed('reminders');
+        }
         resumed(now);
       }),
 
@@ -654,7 +662,11 @@ export function createReminderService({
       resumedListeners.push(listener);
     },
 
-    markOpenRemindersMissed: (at) => serialized(() => markMissed(at)),
+    // No client can be connected yet, so nothing is published (AC 16).
+    markOpenRemindersMissed: (at) =>
+      serialized(async () => {
+        await markMissed(at);
+      }),
   };
 }
 
