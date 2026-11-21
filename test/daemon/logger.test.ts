@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, expect, test } from 'vitest';
@@ -165,4 +165,50 @@ test('control characters in a message are escaped, so one event stays one line',
   for (const part of ['second', 'third', 'fourth', 'tab']) {
     expect(line).toContain(part);
   }
+});
+
+// Security L2, SR-14: loose modes are fixed at startup, the log included.
+test('an existing log file with a loose mode is tightened to 0600', async () => {
+  await prepareStateDir();
+  await writeFile(logFile, '2026-11-18T08:00:00.000Z info stopping\n');
+  await chmod(logFile, 0o644);
+  const logger = createFileLogger({ file: logFile, clock });
+
+  logger.info('started');
+
+  expect(await modeOf(logFile)).toBe(0o600);
+});
+
+test('a loose log that rotates is 0600 as deskreps.log.1', async () => {
+  await prepareStateDir();
+  await writeFile(logFile, 'x'.repeat(100));
+  await chmod(logFile, 0o644);
+  const logger = createFileLogger({ file: logFile, clock, maxBytes: 100 });
+
+  logger.info('started');
+
+  expect(await modeOf(`${logFile}.1`)).toBe(0o600);
+  expect(await modeOf(logFile)).toBe(0o600);
+});
+
+// Security L4, A57: format characters (bidi overrides and isolates,
+// zero-width), line and paragraph separators would reorder or split the line
+// in a terminal or the journal.
+test.each([
+  ['a bidi override', '‮'],
+  ['a bidi isolate', '⁦'],
+  ['a pop directional isolate', '⁩'],
+  ['a zero-width space', '​'],
+  ['a byte order mark', '﻿'],
+  ['a line separator', ' '],
+  ['a paragraph separator', ' '],
+])('%s in a message is escaped', async (_name, character) => {
+  const logger = createFileLogger({ file: logFile, clock });
+
+  logger.warn(`before${character}after`);
+
+  const [line = ''] = await logLines();
+  expect(line).not.toContain(character);
+  expect(line.startsWith('2026-11-19T08:00:00.000Z warn before')).toBe(true);
+  expect(line).toContain('after');
 });

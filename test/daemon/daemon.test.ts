@@ -31,6 +31,7 @@ import {
   errorCode,
   rawRequest,
 } from '../helpers/raw-http.js';
+import { RecordingLogger } from '../helpers/recording-logger.js';
 
 let daemon: RunningDaemon | undefined;
 let webDist: string | undefined;
@@ -77,6 +78,7 @@ async function start(
     repository,
     reminders,
     config: () => testConfig,
+    logger: new RecordingLogger(),
     ...(options.staticRoot !== undefined && {
       staticRoot: options.staticRoot,
     }),

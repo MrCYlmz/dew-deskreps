@@ -1,7 +1,15 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { watch, type FSWatcher } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 
@@ -386,6 +394,58 @@ describe('requests while loading (AC 4)', () => {
     expect(body.exercises.map(({ id }) => id)).toEqual([pushUps.id]);
   });
 
+  // Backend F5: a held request with a body still reaches its route.
+  test.each([
+    ['with a Content-Length', false],
+    ['with a chunked body', true],
+  ])(
+    'a POST %s during loading is held and answered once loading is done',
+    async (_name, chunked) => {
+      const where = await folders();
+      // Today's backup exists, so the write rotates nothing: a rotation would
+      // copy data.json, which is still the pipe.
+      const backup = join(where.dataDir, 'data.json.bak.1');
+      await writeDataFile(where.dataDir, dataFile());
+      await rename(join(where.dataDir, 'data.json'), backup);
+      await utimes(backup, sessionStart, sessionStart);
+      const pipe = blockLoading(where);
+      const pushUps = exercise();
+      const started = start(where);
+      const port = await listening(started.run);
+      const body = new TextEncoder().encode(
+        JSON.stringify({ entries: [{ exerciseId: pushUps.id, amount: 12 }] }),
+      );
+
+      let answered = false;
+      const held = rawRequest(port, {
+        path: '/api/entries',
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(!chunked && { 'content-length': String(body.length) }),
+        },
+        chunks: chunked ? [body.slice(0, 10), body.slice(10)] : [body],
+      }).then((response) => {
+        answered = true;
+        return response;
+      });
+      await rawRequest(port, {
+        path: '/api/state',
+        host: `evil.example:${String(port)}`,
+      });
+      expect(answered).toBe(false);
+
+      await writeFile(pipe, JSON.stringify(dataFile({ exercises: [pushUps] })));
+      const response = await held;
+
+      expect(response.status).toBe(201);
+      const stored = DataFileSchema.parse(
+        JSON.parse(await readFile(join(where.dataDir, 'data.json'), 'utf8')),
+      );
+      expect(stored.entries.map(({ amount }) => amount)).toEqual([12]);
+    },
+  );
+
   test('when loading fails, held connections are closed and the daemon exits non-zero', async () => {
     const where = await folders();
     const pipe = blockLoading(where);
@@ -720,6 +780,26 @@ describe('logging (AC 14, 15, SR-19, A30, A57)', () => {
     started.process.emit('SIGTERM');
     await started.run.exited;
 
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+  });
+
+  // Backend F3, decision fix round 1: a missing built UI (npm run dev before
+  // a build) is one warning in the log, not library output on the console.
+  test('a missing static root is logged as one warning and nothing reaches the console', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(
+      (method) => vi.spyOn(console, method).mockImplementation(() => undefined),
+    );
+    const where = await folders();
+    const staticRoot = join(where.root, 'web', 'dist');
+    const started = await startLoaded(where, { staticRoot });
+    await fetch(url(started.port, '/'));
+
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    const warnings = started.logger.messages('warn');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(staticRoot);
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();
   });
 

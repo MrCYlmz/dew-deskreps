@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,7 @@ import {
   sessionStart,
   type TestApp,
 } from '../helpers/app.js';
+import { StorageError } from '../../src/storage/errors.js';
 import { dataFile, exercise } from '../helpers/data-file.js';
 import { hasControlCharacter } from '../helpers/text.js';
 
@@ -217,5 +219,64 @@ describe('built UI', () => {
       true,
     );
     await expectError(unknown, 404, 'not_found');
+  });
+});
+
+// Decision fix round 1 (security L3, backend F2): an internal error logs the
+// route pattern, never the request path, and the message of the project's own
+// errors only, otherwise just the error name (SR-19, A57).
+describe('internal errors in the log', () => {
+  async function openFailingSkip(error: Error): Promise<TestApp> {
+    harness = await openTestApp({
+      data: dataFile({ exercises: [exercise()] }),
+      reminders: (service) => ({
+        ...service,
+        skip: () => Promise.reject(error),
+      }),
+    });
+    return harness;
+  }
+
+  function skip(app: TestApp, reminderId: string): Promise<Response> {
+    return app.send(`/api/reminders/${reminderId}/skip`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  test('an internal error logs the route pattern, never the request path', async () => {
+    const app = await openFailingSkip(new TypeError('failed'));
+    const reminderId = randomUUID();
+
+    await expectError(await skip(app, reminderId), 500, 'internal_error');
+
+    const errors = app.logger.messages('error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain('/api/reminders/:id/skip');
+    expect(errors[0]).not.toContain(reminderId);
+  });
+
+  test('an error of another class is logged by its name, never its message', async () => {
+    const app = await openFailingSkip(new TypeError('quoted-input-4c1d'));
+
+    await expectError(await skip(app, randomUUID()), 500, 'internal_error');
+
+    const errors = app.logger.messages('error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain('TypeError');
+    expect(errors[0]).not.toContain('quoted-input-4c1d');
+  });
+
+  test("the project's own storage error is logged with its message", async () => {
+    const message = 'writing /tmp/deskreps/data.json failed: disk full';
+    const app = await openFailingSkip(
+      new StorageError('storage_error', message),
+    );
+
+    expect((await skip(app, randomUUID())).status).toBe(500);
+
+    const errors = app.logger.messages('error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain(message);
   });
 });
