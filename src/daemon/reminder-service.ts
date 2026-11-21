@@ -486,7 +486,8 @@ export function createReminderService({
             exerciseId: input.exerciseId,
             amount: input.amount,
             ...(input.sets !== undefined && { sets: input.sets }),
-            at: input.at ?? now.toISOString(),
+            // SR-5: the normal form, so a long fraction does not grow the file.
+            at: new Date(time).toISOString(),
             ...(reminderId !== undefined && { reminderId }),
             ...(input.note !== undefined && { note: input.note }),
           };

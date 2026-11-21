@@ -1,10 +1,10 @@
 import type { Context, ValidationTargets } from 'hono';
 import type { z } from 'zod';
 
-import { issuePath, plainIssueMessage } from '../storage/issues.js';
+import { issuePath, plainIssueMessage } from '../domain/issues.js';
 import { errorResponse } from './errors.js';
 
-// Passed to every zValidator: a bad path id, query or body is 400
+// For zValidator: a bad path id, query or body is 400
 // invalid_request naming the first bad field by its path, never its value
 // (A34, A57).
 

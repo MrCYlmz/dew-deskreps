@@ -14,10 +14,8 @@ const ALLOWED_FETCH_SITES = new Set(['same-origin', 'none']);
 const FOREIGN_FETCH_SITES = new Set(['cross-site', 'same-site']);
 
 // The Host the host check accepted, for the checks after it.
-declare module 'hono' {
-  interface ContextVariableMap {
-    ownHost: string;
-  }
+export interface SecurityEnv {
+  Variables: { ownHost: string };
 }
 
 // SR-4: only the headers the playbook lists.
@@ -48,7 +46,7 @@ const securityHeaders = secureHeaders({
 
 // SR-1: a DNS rebinding page reaches us under its own name, so only our own
 // host and the port we actually bound are accepted.
-function hostCheck(port: () => number): MiddlewareHandler {
+function hostCheck(port: () => number): MiddlewareHandler<SecurityEnv> {
   return async (c, next) => {
     const host = c.req.header('host');
     const ownHosts = [
@@ -64,15 +62,17 @@ function hostCheck(port: () => number): MiddlewareHandler {
 }
 
 // SR-30: a foreign page may navigate to the UI but must not read the API or
-// hold its connections, so this covers GET and HEAD too. The path is the
-// decoded one routing uses, so an encoded /api path cannot slip past.
-const apiFetchSiteCheck: MiddlewareHandler = async (c, next) => {
+// hold its connections, so this covers GET and HEAD too; anywhere else it
+// may only navigate. The path is the decoded one routing uses, so an encoded
+// /api path cannot slip past.
+const fetchSiteCheck: MiddlewareHandler = async (c, next) => {
   const { path } = c.req;
   const fetchSite = c.req.header('sec-fetch-site');
+  const isApi = path === '/api' || path.startsWith('/api/');
   if (
-    (path === '/api' || path.startsWith('/api/')) &&
     fetchSite !== undefined &&
-    FOREIGN_FETCH_SITES.has(fetchSite)
+    FOREIGN_FETCH_SITES.has(fetchSite) &&
+    (isApi || !SAFE_METHODS.has(c.req.method))
   ) {
     return errorResponse(c, 'forbidden_origin', 'Request origin not allowed');
   }
@@ -82,7 +82,7 @@ const apiFetchSiteCheck: MiddlewareHandler = async (c, next) => {
 // SR-2: a website can send simple cross-site requests to localhost; a JSON
 // content type forces a preflight, which we never answer, and Origin and
 // Sec-Fetch-Site reveal the rest.
-const writeCheck: MiddlewareHandler = async (c, next) => {
+const writeCheck: MiddlewareHandler<SecurityEnv> = async (c, next) => {
   if (SAFE_METHODS.has(c.req.method)) {
     await next();
     return;
@@ -123,11 +123,13 @@ const requestBodyLimit = bodyLimit({
     ),
 });
 
-export function securityBaseline(port: () => number): MiddlewareHandler[] {
+export function securityBaseline(
+  port: () => number,
+): MiddlewareHandler<SecurityEnv>[] {
   return [
     securityHeaders,
     hostCheck(port),
-    apiFetchSiteCheck,
+    fetchSiteCheck,
     writeCheck,
     requestBodyLimit,
   ];

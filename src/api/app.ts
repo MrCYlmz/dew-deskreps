@@ -10,6 +10,7 @@ import {
 import type { Repository } from '../domain/ports.js';
 import { errorResponse } from './errors.js';
 import { registerRoutes } from './routes.js';
+import { escapeControlCharacters } from '../domain/issues.js';
 import { securityBaseline } from './security.js';
 
 export interface AppDeps {
@@ -32,7 +33,11 @@ export function createApp(deps: AppDeps): Hono {
   registerRoutes(app, deps);
 
   app.all('/api/*', (c) =>
-    errorResponse(c, 'not_found', `No route for ${c.req.method} ${c.req.path}`),
+    errorResponse(
+      c,
+      'not_found',
+      `No route for ${c.req.method} ${escapeControlCharacters(c.req.path)}`,
+    ),
   );
 
   if (deps.staticRoot !== undefined) {
@@ -51,7 +56,10 @@ export function createApp(deps: AppDeps): Hono {
         'the request body is not valid JSON',
       );
     }
-    console.error(`${c.req.method} ${c.req.path} failed`, error);
+    console.error(
+      `${c.req.method} ${escapeControlCharacters(c.req.path)} failed`,
+      error,
+    );
     return errorResponse(c, 'internal_error', 'Internal error');
   });
 

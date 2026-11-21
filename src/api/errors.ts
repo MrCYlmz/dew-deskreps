@@ -24,8 +24,7 @@ const STATUS_OF: Record<ErrorCode, ContentfulStatusCode> = {
   too_many_streams: 503,
 };
 
-// The one place an error body is built: security checks, routes and the
-// error handler all answer through it.
+// The SPEC §7 error body with the status of its code.
 export function errorResponse(
   c: Context,
   code: ErrorCode,

@@ -66,7 +66,6 @@ export function registerRoutes(
           ? null
           : reminderResponse(state.openReminder),
       nextDueAt: state.nextDueAt?.toISOString() ?? null,
-      // Filled by the pause (#21) and meeting (#12) stories.
       pause: null,
       meeting: { inMeeting: false, since: null, source: null },
       suggestion:

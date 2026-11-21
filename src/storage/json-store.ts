@@ -33,7 +33,7 @@ import {
   isErrorCode,
   writeFileAtomic,
 } from './files.js';
-import { issuePath, plainIssueMessage } from './issues.js';
+import { issuePath, plainIssueMessage } from '../domain/issues.js';
 import { MIGRATIONS, type Migration } from './migrations.js';
 
 export interface JsonStoreOptions {
