@@ -15,7 +15,12 @@ import {
   type TestApp,
 } from '../helpers/app.js';
 import { dataFile, exercise } from '../helpers/data-file.js';
-import { connectTab, stateEvents, type EventStream } from '../helpers/sse.js';
+import {
+  changedKinds,
+  connectTab,
+  stateEvents,
+  type EventStream,
+} from '../helpers/sse.js';
 
 // AC 3, SPEC §4.1 timing: due times are compared with the Clock on a 15 s
 // tick, never with a long timer.
@@ -476,5 +481,66 @@ describe('a wake after a sleep of intervalMinutes or more (AC 13, FR-5, A6)', ()
     expect(instant((await app.state()).session.startedAt)).toBe(
       sessionStart.getTime(),
     );
+  });
+});
+
+// GH-21 AC 16 (GH-22 decision Q3 and AC 7, SPEC §7): a pause ended by a sleep
+// sends `state`; the missed marking after a long sleep also sends
+// `changed: reminders`.
+describe('events of a wake (AC 16)', () => {
+  const streams: EventStream[] = [];
+
+  afterEach(async () => {
+    for (const stream of streams.splice(0)) await stream.close();
+  });
+
+  async function tab(app: TestApp): Promise<EventStream> {
+    const stream = await connectTab(app);
+    streams.push(stream);
+    return stream;
+  }
+
+  test('a pause ended by a long sleep sends state without the pause', async () => {
+    const app = await scheduled();
+    await app.clock.runFor(10 * MINUTE);
+    await pauseFor(app, 30);
+    const stream = await tab(app);
+
+    await sleepUntilTick(app, 2 * 60 * MINUTE);
+
+    const sent = stateEvents(await stream.eventsSoFar());
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.at(-1)).toEqual(await app.state());
+    expect(sent.at(-1)?.pause).toBeNull();
+  });
+
+  test('a pause whose until passed during a short sleep sends state without the pause', async () => {
+    const app = await scheduled();
+    await app.clock.runFor(10 * MINUTE);
+    await pauseFor(app, 10);
+    const stream = await tab(app);
+
+    await sleepUntilTick(app, 30 * MINUTE);
+
+    const sent = stateEvents(await stream.eventsSoFar());
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.at(-1)).toEqual(await app.state());
+    expect(sent.at(-1)?.pause).toBeNull();
+  });
+
+  test('the missed marking after a long sleep sends state and changed: reminders', async () => {
+    const app = await scheduled();
+    await app.clock.runFor(65 * MINUTE);
+    await openReminder(app);
+    const stream = await tab(app);
+
+    await sleepUntilTick(app, 2 * 60 * MINUTE);
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    const sent = stateEvents(events);
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.at(-1)).toEqual(await app.state());
+    expect(sent.at(-1)?.openReminder).toBeNull();
   });
 });

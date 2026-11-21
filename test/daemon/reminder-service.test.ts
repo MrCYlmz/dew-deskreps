@@ -1363,3 +1363,134 @@ describe('marking the open reminders missed (AC 14, FR-27)', () => {
     expect(service.state().openReminder).toBeUndefined();
   });
 });
+
+// GH-21 AC 16 (GH-22 decision Q3 and AC 7, SPEC §7): every pause change sends
+// `state`; a re-fire at resume also sends `changed: reminders`. The pause is
+// kept in memory only (AC 9), so a pause change alone changes no stored data
+// and sends no `changed`.
+describe('events of pause changes (AC 16)', () => {
+  const streams: EventStream[] = [];
+
+  afterEach(async () => {
+    for (const stream of streams.splice(0)) await stream.close();
+  });
+
+  async function tab(app: TestApp): Promise<EventStream> {
+    const stream = await connectTab(app);
+    streams.push(stream);
+    return stream;
+  }
+
+  // The latest state sent is the GET /api/state body after the change.
+  async function expectStateSent(
+    app: TestApp,
+    events: readonly SentEvent[],
+  ): Promise<void> {
+    const sent = stateEvents(events);
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.at(-1)).toEqual(await app.state());
+  }
+
+  test('a pause sends state with the pause and no changed', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(10 * MINUTE);
+    const stream = await tab(app);
+
+    await pauseFor(app, 30);
+
+    const events = await stream.eventsSoFar();
+    await expectStateSent(app, events);
+    expect(instant(stateEvents(events).at(-1)?.pause?.until)).toBe(
+      minutesAfter(sessionStart, 40).getTime(),
+    );
+    expect(changedKinds(events)).toEqual([]);
+  });
+
+  test('a pause replaced sends state with the new until', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(10 * MINUTE);
+    await pauseFor(app, 30);
+    const stream = await tab(app);
+
+    await pauseFor(app, 90);
+
+    const events = await stream.eventsSoFar();
+    await expectStateSent(app, events);
+    expect(instant(stateEvents(events).at(-1)?.pause?.until)).toBe(
+      minutesAfter(sessionStart, 100).getTime(),
+    );
+    expect(changedKinds(events)).toEqual([]);
+  });
+
+  test('a manual resume with no reminder open sends state without the pause and no changed', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(10 * MINUTE);
+    await pauseFor(app, 60);
+    await app.clock.runFor(20 * MINUTE);
+    const stream = await tab(app);
+
+    await resume(app);
+
+    const events = await stream.eventsSoFar();
+    await expectStateSent(app, events);
+    expect(stateEvents(events).at(-1)?.pause).toBeNull();
+    expect(changedKinds(events)).toEqual([]);
+  });
+
+  test('the resume at until with no reminder open sends state without the pause and no changed', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(10 * MINUTE);
+    await pauseFor(app, 30);
+    await app.clock.runFor(30 * MINUTE - SCHEDULER_TICK_MS);
+    const stream = await tab(app);
+
+    await app.clock.runFor(SCHEDULER_TICK_MS);
+
+    const events = await stream.eventsSoFar();
+    await expectStateSent(app, events);
+    expect(stateEvents(events).at(-1)?.pause).toBeNull();
+    expect(changedKinds(events)).toEqual([]);
+  });
+
+  test('a manual resume that re-fires the open pending reminder sends state and changed: reminders', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    await openReminder(app);
+    await pauseFor(app, 60);
+    await app.clock.runFor(20 * MINUTE);
+    const stream = await tab(app);
+
+    await resume(app);
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    await expectStateSent(app, events);
+    const sent = stateEvents(events).at(-1);
+    expect(sent?.pause).toBeNull();
+    expect(instant(sent?.openReminder?.firedAt)).toBe(
+      minutesAfter(sessionStart, 80).getTime(),
+    );
+  });
+
+  test('the resume at until that re-fires a snoozed reminder sends state and changed: reminders', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    await snooze(app, fired.id);
+    await pauseFor(app, 30);
+    await app.clock.runFor(30 * MINUTE - SCHEDULER_TICK_MS);
+    const stream = await tab(app);
+
+    await app.clock.runFor(SCHEDULER_TICK_MS);
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    await expectStateSent(app, events);
+    const sent = stateEvents(events).at(-1);
+    expect(sent?.pause).toBeNull();
+    expect(sent?.openReminder?.status).toBe('pending');
+    expect(instant(sent?.openReminder?.firedAt)).toBe(
+      minutesAfter(sessionStart, 90).getTime(),
+    );
+  });
+});
