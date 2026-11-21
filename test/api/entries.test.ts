@@ -169,6 +169,27 @@ describe('POST /api/entries (AC 13)', () => {
     );
   });
 
+  // SR-5: an unbounded fraction must not grow the data file, so `at` is
+  // stored the way toISOString() writes it.
+  test.each([
+    [
+      'a very long fraction',
+      `2026-11-18T17:00:00.123${'4'.repeat(30_000)}Z`,
+      '2026-11-18T17:00:00.123Z',
+    ],
+    ['no fraction', '2026-11-18T17:00:00Z', '2026-11-18T17:00:00.000Z'],
+  ])('an at with %s is stored in normal form', async (_name, at, normal) => {
+    const app = await open();
+    app.clock.set(minutesAfter(sessionStart, 20));
+
+    await logged(app, {
+      entries: [{ exerciseId: pushUps.id, amount: 20, at }],
+    });
+
+    const [stored] = (await app.stored()).entries;
+    expect(stored?.at).toBe(normal);
+  });
+
   test('accepts an at equal to now', async () => {
     const app = await open();
     const now = minutesAfter(sessionStart, 20);

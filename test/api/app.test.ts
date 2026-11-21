@@ -13,6 +13,7 @@ import {
   type TestApp,
 } from '../helpers/app.js';
 import { dataFile, exercise } from '../helpers/data-file.js';
+import { hasControlCharacter } from '../helpers/text.js';
 
 let harness: TestApp | undefined;
 
@@ -54,6 +55,19 @@ describe('unknown API routes (AC 26)', () => {
         404,
         'not_found',
       );
+    },
+  );
+
+  // A57, SPEC §8: the path arrives decoded, so a message that names it must
+  // not carry newline, ESC or CSI to a terminal.
+  test.each(['/api/x%0Ay%1B%5B31m', '/api/%07%7F', '/api/x%C2%9B31m'])(
+    'GET %s answers 404 not_found with a message free of control characters',
+    async (path) => {
+      const app = await open();
+
+      const message = await expectError(await app.send(path), 404, 'not_found');
+
+      expect(hasControlCharacter(message)).toBe(false);
     },
   );
 

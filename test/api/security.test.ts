@@ -594,6 +594,48 @@ describe('AC 23: cross-site requests to the API (SR-30)', () => {
   });
 });
 
+// SR-30 default-deny (GH-20 security re-review N3): outside /api/ a foreign
+// page may only navigate, so every other method is refused there too,
+// whatever path the router sees: `/%61pix` routes as `/apix`, not the API.
+describe('AC 23: cross-site requests outside the API (SR-30 default-deny)', () => {
+  const pagePaths = ['/', '/assets/index.js', '/missing.png', '/%61pix'];
+  const otherMethods = ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
+
+  describe.each(['cross-site', 'same-site'])('Sec-Fetch-Site %s', (site) => {
+    describe.each(otherMethods)('%s', (method) => {
+      test.each(pagePaths)(
+        '%s with a JSON content type answers 403 forbidden_origin',
+        async (path) => {
+          await expectRejection(
+            await send(path, {
+              method,
+              headers: { ...json, 'sec-fetch-site': site },
+            }),
+            403,
+            'forbidden_origin',
+          );
+        },
+      );
+
+      // Two checks fail at once: SR-30 refuses before the content type is
+      // looked at.
+      test.each(pagePaths)(
+        '%s without a content type answers 403 forbidden_origin',
+        async (path) => {
+          await expectRejection(
+            await send(path, {
+              method,
+              headers: { 'sec-fetch-site': site },
+            }),
+            403,
+            'forbidden_origin',
+          );
+        },
+      );
+    });
+  });
+});
+
 // Playbook: a test walks `app.routes`, so a route added later outside the
 // baseline fails here.
 describe('every registered route', () => {
