@@ -91,7 +91,7 @@ export async function openTestApp(
   const logger = new RecordingLogger();
   // Created when the daemon starts, which the no-tab grace period counts
   // from (FR-9).
-  const events = createEventHub({ clock, logger });
+  const events = createEventHub({ clock });
   const reminders = createReminderService({
     repository,
     clock,
