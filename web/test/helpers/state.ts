@@ -3,9 +3,12 @@ import type { StateResponse } from '../../../src/api/contract';
 export function stateWithSessionStartedAt(startedAt: string): StateResponse {
   return {
     session: { startedAt },
-    pendingReminder: null,
+    openReminder: null,
     nextDueAt: null,
-    meeting: { inMeeting: false },
+    pause: null,
+    meeting: { inMeeting: false, since: null, source: null },
+    suggestion: null,
+    warnings: [],
   };
 }
 
