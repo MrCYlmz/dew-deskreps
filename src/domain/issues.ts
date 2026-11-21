@@ -53,12 +53,17 @@ function printableKey(key: string): string {
     : escaped;
 }
 
-// Control characters would reach the terminal or the journal, and a newline
-// would split the line, so they are written as \uXXXX escapes (A57).
+// Control characters would reach the terminal or the journal, a newline or
+// line separator would split the line, and format characters (bidi
+// overrides, zero-width) would reorder or hide text, so they are written as
+// \uXXXX escapes (A57).
 export function escapeControlCharacters(text: string): string {
-  return text.replaceAll(
-    /\p{Cc}/gu,
-    (character) =>
-      `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
-  );
+  // A character outside the BMP is written as its surrogate pair.
+  return text.replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => {
+    let escaped = '';
+    for (let index = 0; index < character.length; index++) {
+      escaped += `\\u${character.charCodeAt(index).toString(16).padStart(4, '0')}`;
+    }
+    return escaped;
+  });
 }

@@ -1,6 +1,4 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { request, type IncomingHttpHeaders } from 'node:http';
-import { connect } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -27,7 +25,13 @@ import {
   writeDataFile,
 } from '../helpers/data-file.js';
 import { FakeClock } from '../helpers/fake-clock.js';
-import { ErrorBodySchema, securityHeaders } from '../helpers/http.js';
+import { securityHeaders } from '../helpers/http.js';
+import {
+  acceptsConnection,
+  errorCode,
+  rawRequest,
+} from '../helpers/raw-http.js';
+import { RecordingLogger } from '../helpers/recording-logger.js';
 
 let daemon: RunningDaemon | undefined;
 let webDist: string | undefined;
@@ -74,24 +78,12 @@ async function start(
     repository,
     reminders,
     config: () => testConfig,
+    logger: new RecordingLogger(),
     ...(options.staticRoot !== undefined && {
       staticRoot: options.staticRoot,
     }),
   });
   return daemon;
-}
-
-function acceptsConnection(host: string, port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = connect({ host, port });
-    socket.once('connect', () => {
-      socket.destroy();
-      resolve(true);
-    });
-    socket.once('error', () => {
-      resolve(false);
-    });
-  });
 }
 
 // On Linux all of 127.0.0.0/8 reaches the loopback device, so 127.0.0.2
@@ -204,62 +196,6 @@ test('the daemon serves the built UI from its static root at /', async () => {
   expect(response.headers.get('content-type')).toMatch(/^text\/html/);
   expect(await response.text()).toContain('DeskReps built UI');
 });
-
-interface RawResponse {
-  status: number;
-  headers: IncomingHttpHeaders;
-  body: string;
-}
-
-// node:http, unlike fetch, sends the Host header as given and streams a body
-// in chunks without a Content-Length.
-function rawRequest(
-  port: number,
-  options: {
-    path: string;
-    host?: string;
-    method?: string;
-    headers?: Record<string, string>;
-    chunks?: Uint8Array[];
-  },
-): Promise<RawResponse> {
-  return new Promise((resolve, reject) => {
-    const outgoing = request(
-      {
-        host: '127.0.0.1',
-        port,
-        path: options.path,
-        method: options.method ?? 'GET',
-        headers: {
-          ...options.headers,
-          host: options.host ?? `127.0.0.1:${String(port)}`,
-        },
-        agent: false,
-      },
-      (incoming) => {
-        let body = '';
-        incoming.setEncoding('utf8');
-        incoming.on('data', (chunk: string) => {
-          body += chunk;
-        });
-        incoming.on('end', () => {
-          resolve({
-            status: incoming.statusCode ?? 0,
-            headers: incoming.headers,
-            body,
-          });
-        });
-      },
-    );
-    outgoing.on('error', reject);
-    for (const chunk of options.chunks ?? []) outgoing.write(chunk);
-    outgoing.end();
-  });
-}
-
-function errorCode(response: RawResponse): string {
-  return ErrorBodySchema.parse(JSON.parse(response.body)).error.code;
-}
 
 // AC 18: the Host check uses the port the daemon actually bound.
 test.each(['127.0.0.1', 'localhost'])(

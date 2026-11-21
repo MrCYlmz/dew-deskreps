@@ -30,3 +30,17 @@ export class ConfigInvalidError extends Error {
     this.name = 'ConfigInvalidError';
   }
 }
+
+// For a log line (SR-19, A57): the project's own errors name paths and
+// fields, never values, so their message is kept; any other error may quote
+// its input and is named by its class only.
+export function describeForLog(error: unknown): string {
+  if (
+    error instanceof StorageError ||
+    error instanceof LoadRefusedError ||
+    error instanceof ConfigInvalidError
+  ) {
+    return `${error.name}: ${error.message}`;
+  }
+  return error instanceof Error ? error.name : 'unknown error';
+}

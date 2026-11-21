@@ -1,0 +1,927 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { watch, type FSWatcher } from 'node:fs';
+import type * as FsPromises from 'node:fs/promises';
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
+import { createServer, type Server } from 'node:net';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+
+import {
+  ExercisesResponseSchema,
+  StateResponseSchema,
+} from '../../src/api/contract.js';
+import { runDaemon, type DaemonRun } from '../../src/daemon/startup.js';
+import { DataFileSchema, type DataFile } from '../../src/domain/types.js';
+import { MINUTE, sessionStart } from '../helpers/app.js';
+import {
+  dataFile,
+  exercise,
+  makeTempDir,
+  modeOf,
+  removeTempDir,
+  writeDataFile,
+} from '../helpers/data-file.js';
+import { FakeClock } from '../helpers/fake-clock.js';
+import { FakeProcess } from '../helpers/fake-process.js';
+import {
+  clearForeignOwners,
+  reportForeignOwner,
+} from '../helpers/foreign-owner.js';
+import {
+  acceptsConnection,
+  errorCode,
+  rawRequest,
+} from '../helpers/raw-http.js';
+import { RecordingLogger } from '../helpers/recording-logger.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const { withForeignOwners } = await import('../helpers/foreign-owner.js');
+  return withForeignOwners(await importOriginal<typeof FsPromises>());
+});
+
+// SPEC §3.5 startup order, one daemon and config file; §2 lock and logs;
+// SR-7, SR-14, SR-19, A30, A40, A47, A57. Every run uses temporary folders, a
+// fake /proc, a fake clock, a fake process handle and port 0.
+
+// The pid of the daemon under test, as its process handle reports it.
+const OWN_PID = 424242;
+// A pid the tests name in a lock left by another process.
+const OTHER_PID = 5555;
+// SPEC §4.1 timing: the scheduler ticks every 15 s.
+const SCHEDULER_TICK_MS = 15_000;
+
+const alreadyRuns = (pid: number) =>
+  `DeskReps already runs (pid ${String(pid)}); stop it with systemctl --user stop deskreps`;
+const portInUse = (port: number) =>
+  `port ${String(port)} is in use; stop the other program or change port in config.json`;
+
+interface Folders {
+  root: string;
+  configDir: string;
+  dataDir: string;
+  stateDir: string;
+  lockFile: string;
+  procDir: string;
+}
+
+interface Started {
+  run: DaemonRun;
+  clock: FakeClock;
+  logger: RecordingLogger;
+  process: FakeProcess;
+}
+
+interface StartOptions {
+  // 'config' binds the port from config.json, as the real daemon does.
+  port?: number | 'config';
+  staticRoot?: string;
+  lockFile?: string;
+  procDir?: string;
+}
+
+const roots: string[] = [];
+const running: Started[] = [];
+const blockers: Server[] = [];
+const children: ChildProcess[] = [];
+const watchers: FSWatcher[] = [];
+
+beforeEach(() => {
+  process.umask(0o022);
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  clearForeignOwners();
+  for (const watcher of watchers.splice(0)) watcher.close();
+  // A daemon a test left running is stopped before its folders go.
+  for (const { run, process: daemonProcess } of running.splice(0)) {
+    daemonProcess.emit('SIGTERM');
+    await run.exited;
+  }
+  for (const blocker of blockers.splice(0)) {
+    await new Promise((resolve) => blocker.close(resolve));
+  }
+  for (const child of children.splice(0)) child.kill('SIGKILL');
+  for (const root of roots.splice(0)) await removeTempDir(root);
+});
+
+// The data folder exists and is empty; config and state folders are missing,
+// as on a first start.
+async function folders(): Promise<Folders> {
+  const root = await makeTempDir();
+  roots.push(root);
+  const dataDir = join(root, 'share', 'deskreps');
+  await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  const runtimeDir = join(root, 'run');
+  await mkdir(runtimeDir, { mode: 0o700 });
+  const procDir = join(root, 'proc');
+  await mkdir(procDir, { mode: 0o700 });
+  return {
+    root,
+    configDir: join(root, 'config', 'deskreps'),
+    dataDir,
+    stateDir: join(root, 'state', 'deskreps'),
+    lockFile: join(runtimeDir, 'deskreps.lock'),
+    procDir,
+  };
+}
+
+function start(where: Folders, options: StartOptions = {}): Started {
+  const clock = new FakeClock(sessionStart);
+  const logger = new RecordingLogger();
+  const daemonProcess = new FakeProcess(OWN_PID);
+  const port = options.port ?? 0;
+  const run = runDaemon({
+    paths: {
+      configDir: where.configDir,
+      dataDir: where.dataDir,
+      stateDir: where.stateDir,
+      lockFile: options.lockFile ?? where.lockFile,
+      procDir: options.procDir ?? where.procDir,
+      ...(options.staticRoot !== undefined && {
+        staticRoot: options.staticRoot,
+      }),
+    },
+    clock,
+    logger,
+    process: daemonProcess,
+    ...(port !== 'config' && { listenPort: port }),
+  });
+  const started = { run, clock, logger, process: daemonProcess };
+  running.push(started);
+  return started;
+}
+
+async function listening(run: DaemonRun): Promise<number> {
+  const port = await run.bound;
+  if (port === undefined) throw new Error('the daemon did not bind a port');
+  return port;
+}
+
+function url(port: number, path: string): string {
+  return `http://127.0.0.1:${String(port)}${path}`;
+}
+
+// A daemon that answered has finished loading: requests are held until then.
+async function startLoaded(
+  where: Folders,
+  options: StartOptions = {},
+): Promise<Started & { port: number }> {
+  const started = start(where, options);
+  const port = await listening(started.run);
+  const response = await fetch(url(port, '/api/state'));
+  expect(response.status).toBe(200);
+  return { ...started, port };
+}
+
+async function exists(path: string): Promise<boolean> {
+  return stat(path).then(
+    () => true,
+    () => false,
+  );
+}
+
+// A process the test names in a lock, as /proc shows it: NUL after each
+// argument.
+async function fakeProcEntry(
+  procDir: string,
+  pid: number,
+  cmdline: string[],
+): Promise<void> {
+  await mkdir(join(procDir, String(pid)));
+  await writeFile(
+    join(procDir, String(pid), 'cmdline'),
+    cmdline.map((argument) => `${argument}\0`).join(''),
+  );
+}
+
+async function writeLock(lockFile: string, contents: string): Promise<void> {
+  await writeFile(lockFile, contents, { mode: 0o600 });
+}
+
+// A lock left by a running DeskReps daemon.
+async function liveLock(where: Folders): Promise<void> {
+  await fakeProcEntry(where.procDir, OTHER_PID, [
+    '/usr/local/bin/node',
+    '/opt/deskreps/dist/daemon/main.js',
+  ]);
+  await writeLock(where.lockFile, String(OTHER_PID));
+}
+
+async function writeConfig(where: Folders, config: unknown): Promise<void> {
+  await mkdir(where.configDir, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(where.configDir, 'config.json'),
+    JSON.stringify(config),
+    { mode: 0o600 },
+  );
+}
+
+// A port another program holds on 127.0.0.1.
+async function occupiedPort(): Promise<number> {
+  const blocker = createServer();
+  blockers.push(blocker);
+  await new Promise<void>((resolve) => {
+    blocker.listen(0, '127.0.0.1', resolve);
+  });
+  const address = blocker.address();
+  if (address === null || typeof address === 'string') {
+    throw new Error('the blocking server has no port');
+  }
+  return address.port;
+}
+
+// data.json as a named pipe: loading blocks on it until the test writes the
+// file's contents, so a test can act between the bind and the end of loading.
+function blockLoading(where: Folders): string {
+  const pipe = join(where.dataDir, 'data.json');
+  execFileSync('mkfifo', [pipe]);
+  return pipe;
+}
+
+function oneLine(text: string): boolean {
+  return /^[^\n]+\n$/.test(text);
+}
+
+// AC 5: one line on stderr and the same one in the log, no stack trace.
+function expectOneLineRefusal(started: Started, line: string): void {
+  expect(started.process.stderrText).toBe(`${line}\n`);
+  expect(started.logger.messages('error')).toEqual([line]);
+}
+
+describe('startup order (AC 3, A47)', () => {
+  test('startup sets the umask to 0077', async () => {
+    const started = await startLoaded(await folders());
+
+    expect(started.process.umasks).toContain(0o077);
+  });
+
+  test('a missing config.json is written with the defaults, 0600, once the port is bound', async () => {
+    const where = await folders();
+    await startLoaded(where);
+
+    const configPath = join(where.configDir, 'config.json');
+    const written: unknown = JSON.parse(await readFile(configPath, 'utf8'));
+    expect(written).toMatchObject({ port: 4777, intervalMinutes: 60 });
+    expect(await modeOf(configPath)).toBe(0o600);
+    expect(await modeOf(where.configDir)).toBe(0o700);
+  });
+
+  test('a start that fails at step 2 (invalid config) changes nothing in the data folder and takes no lock', async () => {
+    const where = await folders();
+    await writeConfig(where, { intervalMinutes: 99999 });
+    const started = start(where);
+
+    expect(await started.run.exited).not.toBe(0);
+    expect(await started.run.bound).toBeUndefined();
+    expectOneLineRefusal(
+      started,
+      'config.json: intervalMinutes must be between 5 and 480',
+    );
+    expect(await readdir(where.dataDir)).toEqual([]);
+    expect(await exists(where.lockFile)).toBe(false);
+  });
+
+  test('a start that fails at step 3 (lock held) changes nothing in the data folder and writes no config', async () => {
+    const where = await folders();
+    await liveLock(where);
+    const started = start(where);
+
+    expect(await started.run.exited).not.toBe(0);
+    expect(await started.run.bound).toBeUndefined();
+    expectOneLineRefusal(started, alreadyRuns(OTHER_PID));
+    expect(await readdir(where.dataDir)).toEqual([]);
+    expect(await exists(join(where.configDir, 'config.json'))).toBe(false);
+  });
+
+  test('a start that fails at step 4 (port in use) changes nothing in the data folder and writes no config', async () => {
+    const where = await folders();
+    const started = start(where, { port: await occupiedPort() });
+
+    expect(await started.run.exited).not.toBe(0);
+    expect(await started.run.bound).toBeUndefined();
+    expect(oneLine(started.process.stderrText)).toBe(true);
+    expect(await exists(where.lockFile)).toBe(false);
+    expect(await readdir(where.dataDir)).toEqual([]);
+    expect(await exists(join(where.configDir, 'config.json'))).toBe(false);
+  });
+
+  test('the config is read before the lock: an invalid config and a held lock refuse with the config line', async () => {
+    const where = await folders();
+    await writeConfig(where, { intervalMinutes: 99999 });
+    await liveLock(where);
+    const started = start(where);
+
+    await started.run.exited;
+    expectOneLineRefusal(
+      started,
+      'config.json: intervalMinutes must be between 5 and 480',
+    );
+  });
+
+  test('the lock is taken before the bind: a held lock and a port in use refuse with the lock line', async () => {
+    const where = await folders();
+    await liveLock(where);
+    const started = start(where, { port: await occupiedPort() });
+
+    await started.run.exited;
+    expectOneLineRefusal(started, alreadyRuns(OTHER_PID));
+  });
+
+  test('the directory checks come first: a data folder owned by another user and an invalid config refuse with the folder line', async () => {
+    const where = await folders();
+    await writeConfig(where, { intervalMinutes: 99999 });
+    reportForeignOwner(where.dataDir);
+    const started = start(where);
+
+    await started.run.exited;
+    expect(started.process.stderrText).toContain('owned by another user');
+    expect(started.process.stderrText).toContain(where.dataDir);
+  });
+});
+
+describe('requests while loading (AC 4)', () => {
+  test('a request with a foreign Host during loading is refused by the security middleware at once', async () => {
+    const where = await folders();
+    const pipe = blockLoading(where);
+    const started = start(where);
+    const port = await listening(started.run);
+
+    const response = await rawRequest(port, {
+      path: '/api/state',
+      host: `evil.example:${String(port)}`,
+    });
+
+    expect(response.status).toBe(403);
+    expect(errorCode(response)).toBe('forbidden_host');
+    await writeFile(pipe, JSON.stringify(dataFile()));
+    expect((await fetch(url(port, '/api/state'))).status).toBe(200);
+  });
+
+  test('a request during loading is held and answered normally once loading is done', async () => {
+    const where = await folders();
+    const pipe = blockLoading(where);
+    const pushUps = exercise({ name: 'Push-ups' });
+    const started = start(where);
+    const port = await listening(started.run);
+
+    let answered = false;
+    const held = fetch(url(port, '/api/exercises')).then((response) => {
+      answered = true;
+      return response;
+    });
+    // Answered at once (previous test), so the held request had its turn.
+    await rawRequest(port, {
+      path: '/api/state',
+      host: `evil.example:${String(port)}`,
+    });
+    expect(answered).toBe(false);
+
+    await writeFile(pipe, JSON.stringify(dataFile({ exercises: [pushUps] })));
+    const response = await held;
+
+    expect(response.status).toBe(200);
+    const body = ExercisesResponseSchema.parse(await response.json());
+    expect(body.exercises.map(({ id }) => id)).toEqual([pushUps.id]);
+  });
+
+  // Backend F5: a held request with a body still reaches its route.
+  test.each([
+    ['with a Content-Length', false],
+    ['with a chunked body', true],
+  ])(
+    'a POST %s during loading is held and answered once loading is done',
+    async (_name, chunked) => {
+      const where = await folders();
+      // Today's backup exists, so the write rotates nothing: a rotation would
+      // copy data.json, which is still the pipe.
+      const backup = join(where.dataDir, 'data.json.bak.1');
+      await writeDataFile(where.dataDir, dataFile());
+      await rename(join(where.dataDir, 'data.json'), backup);
+      await utimes(backup, sessionStart, sessionStart);
+      const pipe = blockLoading(where);
+      const pushUps = exercise();
+      const started = start(where);
+      const port = await listening(started.run);
+      const body = new TextEncoder().encode(
+        JSON.stringify({ entries: [{ exerciseId: pushUps.id, amount: 12 }] }),
+      );
+
+      let answered = false;
+      const held = rawRequest(port, {
+        path: '/api/entries',
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(!chunked && { 'content-length': String(body.length) }),
+        },
+        chunks: chunked ? [body.slice(0, 10), body.slice(10)] : [body],
+      }).then((response) => {
+        answered = true;
+        return response;
+      });
+      await rawRequest(port, {
+        path: '/api/state',
+        host: `evil.example:${String(port)}`,
+      });
+      expect(answered).toBe(false);
+
+      await writeFile(pipe, JSON.stringify(dataFile({ exercises: [pushUps] })));
+      const response = await held;
+
+      expect(response.status).toBe(201);
+      const stored = DataFileSchema.parse(
+        JSON.parse(await readFile(join(where.dataDir, 'data.json'), 'utf8')),
+      );
+      expect(stored.entries.map(({ amount }) => amount)).toEqual([12]);
+    },
+  );
+
+  test('when loading fails, held connections are closed and the daemon exits non-zero', async () => {
+    const where = await folders();
+    const pipe = blockLoading(where);
+    const started = start(where);
+    const port = await listening(started.run);
+
+    const held = fetch(url(port, '/api/state'));
+    const settled = held.then(
+      () => 'answered',
+      () => 'closed',
+    );
+    await rawRequest(port, {
+      path: '/api/state',
+      host: `evil.example:${String(port)}`,
+    });
+    await writeFile(pipe, 'not json');
+
+    expect(await started.run.exited).not.toBe(0);
+    expect(await settled).toBe('closed');
+    expect(oneLine(started.process.stderrText)).toBe(true);
+    expect(await exists(where.lockFile)).toBe(false);
+  });
+});
+
+describe('startup failures (AC 5)', () => {
+  test('an invalid config prints one line naming the field, never its value', async () => {
+    const where = await folders();
+    await writeConfig(where, { intervalMinutes: 99999 });
+    const started = start(where);
+
+    expect(await started.run.exited).not.toBe(0);
+    expectOneLineRefusal(
+      started,
+      'config.json: intervalMinutes must be between 5 and 480',
+    );
+    expect(started.process.stderrText).not.toContain('99999');
+  });
+
+  test('a loading refusal from storage prints one line, removes the own lock and exits non-zero', async () => {
+    const where = await folders();
+    await writeFile(join(where.dataDir, 'data.json'), 'not json', {
+      mode: 0o600,
+    });
+    const started = start(where);
+
+    expect(await started.run.exited).not.toBe(0);
+    expect(oneLine(started.process.stderrText)).toBe(true);
+    expect(started.process.stderrText).toContain('data.json');
+    expect(started.logger.messages('error')).toEqual([
+      started.process.stderrText.trimEnd(),
+    ]);
+    expect(await exists(where.lockFile)).toBe(false);
+  });
+
+  test('a data folder owned by another user prints one line and exits non-zero', async () => {
+    const where = await folders();
+    reportForeignOwner(where.dataDir);
+    const started = start(where);
+
+    expect(await started.run.exited).not.toBe(0);
+    expect(oneLine(started.process.stderrText)).toBe(true);
+    expect(started.process.stderrText).toContain('owned by another user');
+    expect(started.logger.messages('error')).toEqual([
+      started.process.stderrText.trimEnd(),
+    ]);
+    expect(await exists(where.lockFile)).toBe(false);
+  });
+});
+
+describe('one daemon (AC 6–9, SR-7, A40)', () => {
+  test('the lock is created 0600 at the lock path and holds the daemon pid', async () => {
+    const where = await folders();
+    await startLoaded(where);
+
+    expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
+      String(OWN_PID),
+    );
+    expect(await modeOf(where.lockFile)).toBe(0o600);
+  });
+
+  test('a lock in the missing state folder is created there, in a 0700 folder', async () => {
+    const where = await folders();
+    const lockFile = join(where.stateDir, 'deskreps.lock');
+    await startLoaded(where, { lockFile });
+
+    expect((await readFile(lockFile, 'utf8')).trim()).toBe(String(OWN_PID));
+    expect(await modeOf(where.stateDir)).toBe(0o700);
+  });
+
+  test('a lock naming a running DeskReps daemon refuses the start and is left in place', async () => {
+    const where = await folders();
+    await liveLock(where);
+    const started = start(where);
+
+    expect(await started.run.exited).not.toBe(0);
+    expectOneLineRefusal(started, alreadyRuns(OTHER_PID));
+    expect(await readFile(where.lockFile, 'utf8')).toBe(String(OTHER_PID));
+  });
+
+  test('a lock naming a pid that does not run is stale: the start takes the lock', async () => {
+    const where = await folders();
+    await writeLock(where.lockFile, String(OTHER_PID));
+    await startLoaded(where);
+
+    expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
+      String(OWN_PID),
+    );
+  });
+
+  test('a lock naming a pid that runs another program is stale: the start takes the lock', async () => {
+    const where = await folders();
+    await fakeProcEntry(where.procDir, OTHER_PID, [
+      'bash',
+      '-c',
+      'node /opt/deskreps/dist/daemon/main.js',
+    ]);
+    await writeLock(where.lockFile, String(OTHER_PID));
+    await startLoaded(where);
+
+    expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
+      String(OWN_PID),
+    );
+  });
+
+  test('an empty lock is stale: the start takes the lock', async () => {
+    const where = await folders();
+    await writeLock(where.lockFile, '');
+    await startLoaded(where);
+
+    expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
+      String(OWN_PID),
+    );
+  });
+
+  describe('against the real /proc', () => {
+    async function spawnNode(script: string): Promise<number> {
+      await mkdir(join(script, '..'), { recursive: true });
+      await writeFile(script, 'setInterval(() => {}, 1 << 30);\n');
+      const child = spawn(process.execPath, [script], { stdio: 'ignore' });
+      children.push(child);
+      await new Promise<void>((resolve, reject) => {
+        child.once('spawn', resolve);
+        child.once('error', reject);
+      });
+      if (child.pid === undefined) throw new Error('the child has no pid');
+      return child.pid;
+    }
+
+    test('a lock naming a running node dist/daemon/main.js refuses the start', async () => {
+      const where = await folders();
+      const pid = await spawnNode(
+        join(where.root, 'checkout', 'dist', 'daemon', 'main.js'),
+      );
+      await writeLock(where.lockFile, String(pid));
+      const started = start(where, { procDir: '/proc' });
+
+      expect(await started.run.exited).not.toBe(0);
+      expectOneLineRefusal(started, alreadyRuns(pid));
+    });
+
+    test('a lock naming a running node with another script is stale', async () => {
+      const where = await folders();
+      const pid = await spawnNode(join(where.root, 'other', 'main.js'));
+      await writeLock(where.lockFile, String(pid));
+      await startLoaded(where, { procDir: '/proc' });
+
+      expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
+        String(OWN_PID),
+      );
+    });
+  });
+
+  test('a start that fails after taking the lock removes it', async () => {
+    const where = await folders();
+    await writeFile(join(where.dataDir, 'data.json'), 'not json', {
+      mode: 0o600,
+    });
+    const started = start(where);
+
+    await started.run.exited;
+    expect(await exists(where.lockFile)).toBe(false);
+  });
+
+  test('on stop the daemon removes its own lock', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+
+    started.process.emit('SIGTERM');
+
+    expect(await started.run.exited).toBe(0);
+    expect(await exists(where.lockFile)).toBe(false);
+  });
+
+  test('on stop a lock rewritten by another daemon is left in place', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+    await writeLock(where.lockFile, '7777');
+
+    started.process.emit('SIGTERM');
+
+    expect(await started.run.exited).toBe(0);
+    expect(await readFile(where.lockFile, 'utf8')).toBe('7777');
+  });
+});
+
+describe('port (AC 10)', () => {
+  test('the daemon binds the port from config.json', async () => {
+    const where = await folders();
+    const free = await occupiedPort();
+    await new Promise((resolve) => blockers.pop()?.close(resolve));
+    await writeConfig(where, { port: free });
+    const started = start(where, { port: 'config' });
+
+    expect(await listening(started.run)).toBe(free);
+    expect((await fetch(url(free, '/api/state'))).status).toBe(200);
+  });
+
+  test('a port in use refuses the start with the line naming the configured port', async () => {
+    const where = await folders();
+    const port = await occupiedPort();
+    await writeConfig(where, { port });
+    const started = start(where, { port: 'config' });
+
+    expect(await started.run.exited).not.toBe(0);
+    expectOneLineRefusal(started, portInUse(port));
+    expect(await exists(where.lockFile)).toBe(false);
+  });
+});
+
+describe('wiring (AC 11)', () => {
+  test('smoke: the started daemon answers GET /api/state per the contract', async () => {
+    const started = start(await folders());
+    const port = await listening(started.run);
+
+    const response = await fetch(url(port, '/api/state'));
+
+    expect(response.status).toBe(200);
+    expect(StateResponseSchema.safeParse(await response.json()).success).toBe(
+      true,
+    );
+  });
+
+  test('the daemon serves the data file of its data folder', async () => {
+    const where = await folders();
+    const pushUps = exercise({ name: 'Push-ups' });
+    await writeDataFile(where.dataDir, dataFile({ exercises: [pushUps] }));
+    const { port } = await startLoaded(where);
+
+    const response = await fetch(url(port, '/api/exercises'));
+    const body = ExercisesResponseSchema.parse(await response.json());
+
+    expect(body.exercises.map(({ id }) => id)).toEqual([pushUps.id]);
+  });
+
+  test('a first start seeds data.json in the data folder', async () => {
+    const where = await folders();
+    await startLoaded(where);
+
+    const stored: DataFile = DataFileSchema.parse(
+      JSON.parse(await readFile(join(where.dataDir, 'data.json'), 'utf8')),
+    );
+    expect(stored.exercises.map(({ name }) => name).sort()).toEqual(
+      ['Dips', 'Plank', 'Pull-ups', 'Push-ups', 'Squats'].sort(),
+    );
+  });
+
+  test('the daemon serves the built UI from its static root', async () => {
+    const where = await folders();
+    const staticRoot = join(where.root, 'web-dist');
+    await mkdir(staticRoot);
+    await writeFile(
+      join(staticRoot, 'index.html'),
+      '<!doctype html><title>DeskReps built UI</title>',
+    );
+    const { port } = await startLoaded(where, { staticRoot });
+
+    const response = await fetch(url(port, '/'));
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('DeskReps built UI');
+  });
+
+  test('the scheduler starts only once loading is done', async () => {
+    const where = await folders();
+    const pipe = blockLoading(where);
+    const started = start(where);
+    const port = await listening(started.run);
+
+    expect(started.clock.intervals()).not.toContain(SCHEDULER_TICK_MS);
+
+    await writeFile(pipe, JSON.stringify(dataFile()));
+    expect((await fetch(url(port, '/api/state'))).status).toBe(200);
+    expect(started.clock.intervals()).toContain(SCHEDULER_TICK_MS);
+  });
+
+  test('the scheduler runs on the injected clock: a reminder fires after the default interval', async () => {
+    const where = await folders();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [exercise()] }));
+    const started = await startLoaded(where);
+
+    await started.clock.runFor(60 * MINUTE);
+
+    const response = await fetch(url(started.port, '/api/state'));
+    const state = StateResponseSchema.parse(await response.json());
+    expect(state.openReminder?.status).toBe('pending');
+  });
+});
+
+describe('logging (AC 14, 15, SR-19, A30, A57)', () => {
+  test('the start logs one info line with the address it listens on', async () => {
+    const started = await startLoaded(await folders());
+
+    expect(
+      started.logger
+        .messages('info')
+        .filter((message) =>
+          message.includes(`http://127.0.0.1:${String(started.port)}`),
+        ),
+    ).toHaveLength(1);
+  });
+
+  test('the daemon writes nothing to the console while it starts, serves and stops', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(
+      (method) => vi.spyOn(console, method).mockImplementation(() => undefined),
+    );
+    const where = await folders();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [exercise()] }));
+    const started = await startLoaded(where);
+    await started.clock.runFor(60 * MINUTE);
+    await fetch(url(started.port, '/api/state'));
+
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+  });
+
+  // Backend F3, decision fix round 1: a missing built UI (npm run dev before
+  // a build) is one warning in the log, not library output on the console.
+  test('a missing static root is logged as one warning and nothing reaches the console', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(
+      (method) => vi.spyOn(console, method).mockImplementation(() => undefined),
+    );
+    const where = await folders();
+    const staticRoot = join(where.root, 'web', 'dist');
+    const started = await startLoaded(where, { staticRoot });
+    await fetch(url(started.port, '/'));
+
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    const warnings = started.logger.messages('warn');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(staticRoot);
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+  });
+
+  test('notes, skip reasons and bad values from requests never reach the log', async () => {
+    const note = 'note-7f3a-private';
+    const reason = 'reason-91c2-private';
+    const badValue = 'value-5d0e-private';
+    const pushUps = exercise();
+    const where = await folders();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [pushUps] }));
+    const started = await startLoaded(where);
+    const post = (path: string, body: unknown) =>
+      fetch(url(started.port, path), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    expect(
+      (
+        await post('/api/entries', {
+          entries: [{ exerciseId: pushUps.id, amount: 10, note }],
+        })
+      ).status,
+    ).toBe(201);
+    await started.clock.runFor(60 * MINUTE);
+    const state = StateResponseSchema.parse(
+      await (await fetch(url(started.port, '/api/state'))).json(),
+    );
+    const reminderId = state.openReminder?.id ?? 'no-open-reminder';
+    expect(
+      (await post(`/api/reminders/${reminderId}/skip`, { reason })).status,
+    ).toBe(200);
+    expect(
+      (
+        await post('/api/entries', {
+          entries: [{ exerciseId: pushUps.id, amount: badValue }],
+        })
+      ).status,
+    ).toBe(400);
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    const logged = started.logger.lines
+      .map(({ message }) => message)
+      .join('\n');
+    for (const secret of [note, reason, badValue]) {
+      expect(logged).not.toContain(secret);
+    }
+  });
+});
+
+describe('stop (AC 16)', () => {
+  test.each(['SIGTERM', 'SIGINT'])(
+    'on %s the daemon stops accepting connections, stops the scheduler, logs stopping and exits 0',
+    async (signal) => {
+      const where = await folders();
+      const started = await startLoaded(where);
+
+      started.process.emit(signal);
+
+      expect(await started.run.exited).toBe(0);
+      expect(await acceptsConnection('127.0.0.1', started.port)).toBe(false);
+      expect(started.clock.intervals()).not.toContain(SCHEDULER_TICK_MS);
+      expect(started.logger.messages('info')).toContain('stopping');
+      expect(await exists(where.lockFile)).toBe(false);
+    },
+  );
+
+  test('a write queued before the signal is on disk afterwards', async () => {
+    const where = await folders();
+    const pushUps = exercise();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [pushUps] }));
+    const started = await startLoaded(where);
+
+    // The signal arrives while the write's temp file is on disk, before the
+    // rename that finishes it.
+    const watcher = watch(where.dataDir, (_event, name) => {
+      if (name?.includes('.tmp-') === true) {
+        watcher.close();
+        started.process.emit('SIGTERM');
+      }
+    });
+    watchers.push(watcher);
+    const posted = fetch(url(started.port, '/api/entries'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        entries: [{ exerciseId: pushUps.id, amount: 17 }],
+      }),
+    }).catch(() => undefined);
+
+    expect(await started.run.exited).toBe(0);
+    await posted;
+    const stored = DataFileSchema.parse(
+      JSON.parse(await readFile(join(where.dataDir, 'data.json'), 'utf8')),
+    );
+    expect(stored.entries.map(({ amount }) => amount)).toEqual([17]);
+  });
+});
+
+describe('crash (AC 17)', () => {
+  test.each([
+    ['an uncaught exception', 'uncaughtException'],
+    ['an unhandled rejection', 'unhandledRejection'],
+  ])(
+    'on %s the daemon logs one error line without values, removes its lock and exits 1',
+    async (_name, event) => {
+      const where = await folders();
+      const started = await startLoaded(where);
+      const secret = 'secret-3b8e-value';
+      const errorsBefore = started.logger.messages('error').length;
+
+      started.process.emit(event, new Error(secret), Promise.resolve());
+
+      expect(await started.run.exited).toBe(1);
+      expect(oneLine(started.process.stderrText)).toBe(true);
+      expect(started.process.stderrText).not.toContain(secret);
+      const errors = started.logger.messages('error').slice(errorsBefore);
+      expect(errors).toHaveLength(1);
+      expect(errors.join('')).not.toContain(secret);
+      expect(await exists(where.lockFile)).toBe(false);
+    },
+  );
+});

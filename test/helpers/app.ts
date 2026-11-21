@@ -26,6 +26,7 @@ import {
 } from './data-file.js';
 import { FakeClock } from './fake-clock.js';
 import { appPort, daemonRequest, ownHost } from './http.js';
+import { RecordingLogger } from './recording-logger.js';
 
 // The session every app test starts, unless it asks for another.
 export const sessionStart = new Date('2026-11-19T08:00:00.000Z');
@@ -47,6 +48,8 @@ export interface TestAppOptions {
   config?: Config;
   start?: Date;
   staticRoot?: string;
+  // Replaces service calls, e.g. with one that fails the way no test data can.
+  reminders?: (service: ReminderService) => ReminderService;
 }
 
 export interface SendOptions {
@@ -60,6 +63,7 @@ export interface TestApp {
   app: Hono;
   clock: FakeClock;
   reminders: ReminderService;
+  logger: RecordingLogger;
   dataDir: string;
   setConfig: (config: Config) => void;
   // A write from the UI's own origin, the way the browser sends it.
@@ -88,11 +92,13 @@ export async function openTestApp(
     config: () => config,
     startedAt: clock.now(),
   });
+  const logger = new RecordingLogger();
   const app = createApp({
     port: () => appPort,
     repository,
-    reminders,
+    reminders: options.reminders?.(reminders) ?? reminders,
     config: () => config,
+    logger,
     ...(options.staticRoot !== undefined && {
       staticRoot: options.staticRoot,
     }),
@@ -133,6 +139,7 @@ export async function openTestApp(
     app,
     clock,
     reminders,
+    logger,
     dataDir,
     setConfig(next) {
       config = next;

@@ -1,15 +1,24 @@
-import type { Clock } from '../domain/ports.js';
+import type { Clock, Logger } from '../domain/ports.js';
+import { describeForLog } from '../storage/errors.js';
 
-export const systemClock: Clock = {
+// The wall-clock time alone, for the file logger, which the system clock
+// itself logs to.
+export const wallClock: Pick<Clock, 'now'> = {
   now: () => new Date(),
-  every(intervalMs, run) {
-    const timer = setInterval(() => {
-      run().catch((error: unknown) => {
-        console.error('A timed run failed', error);
-      });
-    }, intervalMs);
-    return () => {
-      clearInterval(timer);
-    };
-  },
 };
+
+export function createSystemClock(logger: Logger): Clock {
+  return {
+    now: wallClock.now,
+    every(intervalMs, run) {
+      const timer = setInterval(() => {
+        run().catch((error: unknown) => {
+          logger.error(`a timed run failed: ${describeForLog(error)}`);
+        });
+      }, intervalMs);
+      return () => {
+        clearInterval(timer);
+      };
+    },
+  };
+}

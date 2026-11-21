@@ -1,13 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import {
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  stat,
-} from 'node:fs/promises';
+import { lstat, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { z } from 'zod';
@@ -26,8 +18,8 @@ import {
 import { DATA_FILE, rotateDailyBackups, writeExtraBackup } from './backups.js';
 import { LoadRefusedError, StorageError } from './errors.js';
 import {
-  PRIVATE_DIRECTORY_MODE,
   PRIVATE_FILE_MODE,
+  claimDirectory,
   claimPrivate,
   fileStamp,
   isErrorCode,
@@ -96,8 +88,7 @@ export async function openJsonStore({
 // symlink in the folder is not the daemon's file: chmod would change its
 // target.
 async function claimDataDirectory(dataDir: string): Promise<void> {
-  await mkdir(dataDir, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
-  await claimPrivate(dataDir, await stat(dataDir), PRIVATE_DIRECTORY_MODE);
+  await claimDirectory(dataDir);
   for (const name of await readdir(dataDir)) {
     if (!name.startsWith(DATA_FILE)) continue;
     const path = join(dataDir, name);
@@ -337,5 +328,6 @@ function createRepository(
       queue = written.catch(() => undefined);
       return written;
     },
+    settled: () => queue.then(() => undefined),
   };
 }

@@ -1,13 +1,15 @@
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
+import { routePath } from 'hono/route';
 
 import type { Config } from '../config.js';
 import {
   RequestRefused,
   type ReminderService,
 } from '../daemon/reminder-service.js';
-import type { Repository } from '../domain/ports.js';
+import type { Logger, Repository } from '../domain/ports.js';
+import { describeForLog } from '../storage/errors.js';
 import { errorResponse } from './errors.js';
 import { registerRoutes } from './routes.js';
 import { escapeControlCharacters } from '../domain/issues.js';
@@ -22,6 +24,7 @@ export interface AppDeps {
   repository: Repository;
   reminders: ReminderService;
   config: () => Config;
+  logger: Logger;
 }
 
 export function createApp(deps: AppDeps): Hono {
@@ -56,9 +59,9 @@ export function createApp(deps: AppDeps): Hono {
         'the request body is not valid JSON',
       );
     }
-    console.error(
-      `${c.req.method} ${escapeControlCharacters(c.req.path)} failed`,
-      error,
+    // The route pattern, not the path: the path is the client's text.
+    deps.logger.error(
+      `${c.req.method} ${routePath(c)} failed: ${describeForLog(error)}`,
     );
     return errorResponse(c, 'internal_error', 'Internal error');
   });
