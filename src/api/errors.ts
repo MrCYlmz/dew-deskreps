@@ -7,7 +7,6 @@ import type { ErrorBody, ErrorCode } from './contract.js';
 const STATUS_OF: Record<ErrorCode, ContentfulStatusCode> = {
   invalid_request: 400,
   unknown_exercise: 400,
-  invalid_import: 400,
   forbidden_host: 403,
   forbidden_origin: 403,
   not_found: 404,

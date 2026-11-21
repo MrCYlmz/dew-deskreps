@@ -52,7 +52,6 @@ function queryInteger(min: number, max: number, fallback: number) {
 export const ErrorCodeSchema = z.enum([
   'invalid_request',
   'unknown_exercise',
-  'invalid_import',
   'forbidden_host',
   'forbidden_origin',
   'not_found',
@@ -166,7 +165,6 @@ export const ConfigSchema = z.strictObject({
   snoozeMinutes: boundedInteger(1, 120),
   nagRepeatMinutes: boundedInteger(1, 60),
   maxNags: boundedInteger(0, 10),
-  streakMinReminders: boundedInteger(1, 24),
   skipReasons: z.array(plainText(1, 40)).max(10),
   sound: z.strictObject({
     enabled: z.boolean(),
