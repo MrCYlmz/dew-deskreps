@@ -3,16 +3,20 @@ import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 
 import { createApp } from '../api/app.js';
-import type { Clock } from '../domain/ports.js';
+import type { Config } from '../config.js';
+import type { Repository } from '../domain/ports.js';
+import type { ReminderService } from './reminder-service.js';
 
 // The API holds the user's data: never reachable from other machines.
 const HOSTNAME = '127.0.0.1';
 
 export interface DaemonOptions {
-  clock: Clock;
   // 0 takes a free port; RunningDaemon.port reports the real one.
   port: number;
   staticRoot?: string;
+  repository: Repository;
+  reminders: ReminderService;
+  config: () => Config;
 }
 
 export interface RunningDaemon {
@@ -25,11 +29,13 @@ export async function startDaemon(
 ): Promise<RunningDaemon> {
   let boundPort = options.port;
   const app = createApp({
-    startedAt: options.clock.now(),
     port: () => boundPort,
     ...(options.staticRoot !== undefined && {
       staticRoot: options.staticRoot,
     }),
+    repository: options.repository,
+    reminders: options.reminders,
+    config: options.config,
   });
 
   const { server, address } = await new Promise<{

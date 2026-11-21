@@ -2,6 +2,8 @@ import type { DataFile } from './types.js';
 
 export interface Clock {
   now(): Date;
+  // Runs `run` every `intervalMs` until the returned function is called.
+  every(intervalMs: number, run: () => Promise<void>): () => void;
 }
 
 export interface Repository {

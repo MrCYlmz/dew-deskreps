@@ -25,6 +25,7 @@ export const DEFAULT_MIC_PROCESS_NAMES = [
 export const DEFAULT_PORT = 4777;
 
 // Fixed values of SPEC §3.3, not settings.
+export const SCHEDULER_TICK_MS = 15_000;
 export const DAILY_BACKUPS = 7;
 export const SET_ASIDE_INVALID_FILES = 5;
 

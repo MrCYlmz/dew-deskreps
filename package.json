@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.9",
+    "@hono/zod-validator": "^0.9.1",
     "hono": "^4.13.19",
     "preact": "^11.2.0",
     "zod": "^4.6.7"
