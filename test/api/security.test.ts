@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import type { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
-import { createApp } from '../../src/api/app.js';
+import { openTestApp, type TestApp } from '../helpers/app.js';
+import { dataFile, exercise } from '../helpers/data-file.js';
 import {
   appPort,
   daemonRequest,
@@ -15,15 +16,16 @@ import {
   type DaemonRequestOptions,
 } from '../helpers/http.js';
 
-// Security baseline, ACs 17–21; header values, codes and order from the
-// playbook's API conventions, "Security baseline".
+// Security baseline, ACs 17–21 of GH-1 and SR-30 (AC 23 of GH-3); header
+// values, codes and order from the playbook's API conventions, "Security
+// baseline", and SPEC §8.1.
 
-const startedAt = new Date('2026-11-19T08:15:00.000Z');
 const ownOrigin = `http://${ownHost}`;
 const json = { 'content-type': 'application/json' };
 const bodyLimitBytes = 64 * 1024;
 
 let webDist: string;
+let harness: TestApp;
 let app: Hono;
 
 beforeEach(async () => {
@@ -34,10 +36,15 @@ beforeEach(async () => {
   );
   await mkdir(join(webDist, 'assets'));
   await writeFile(join(webDist, 'assets', 'index.js'), 'export {};');
-  app = createApp({ startedAt, port: () => appPort, staticRoot: webDist });
+  harness = await openTestApp({
+    data: dataFile({ exercises: [exercise()] }),
+    staticRoot: webDist,
+  });
+  app = harness.app;
 });
 
 afterEach(async () => {
+  await harness.close();
   await rm(webDist, { recursive: true, force: true });
 });
 
@@ -55,8 +62,8 @@ async function expectRejection(
   expect(body.error.code).toBe(code);
 }
 
-// A write that passes every check reaches routing: GH-1 has no write routes,
-// so it ends in the API's own 404.
+// A write that passes every check reaches routing: /api/state has no write
+// route, so it ends in the API's own 404.
 async function expectPassedSecurity(response: Response) {
   await expectRejection(response, 404, 'not_found');
 }
@@ -136,6 +143,35 @@ describe('AC 18: Host check', () => {
     test.each(paths)('%s answers 403 forbidden_host', async (path) => {
       await expectRejection(await send(path, { host }), 403, 'forbidden_host');
     });
+  });
+
+  // The check compares with the bound port and the server's own names, never
+  // with another part of the same request.
+  test.each([
+    ['X-Forwarded-Host', { 'x-forwarded-host': ownHost }],
+    ['Forwarded', { forwarded: `host=${ownHost}` }],
+    ['X-Forwarded-For', { 'x-forwarded-for': '127.0.0.1' }],
+  ])(
+    'a foreign Host with an own %s header still answers 403 forbidden_host',
+    async (_name, headers) => {
+      await expectRejection(
+        await send('/api/state', { host: 'evil.example:4777', headers }),
+        403,
+        'forbidden_host',
+      );
+    },
+  );
+
+  test('a foreign Host is rejected even when the absolute-form URL names the daemon', async () => {
+    await expectRejection(
+      await app.request(
+        new Request(`http://${ownHost}/api/state`, {
+          headers: { host: 'evil.example:4777' },
+        }),
+      ),
+      403,
+      'forbidden_host',
+    );
   });
 
   test('a foreign Host is rejected before any check on writes', async () => {
@@ -301,6 +337,36 @@ describe('AC 19: origin of writes', () => {
     await expectPassedSecurity(await app.request(absoluteFormWrite(ownOrigin)));
   });
 
+  test.each([
+    ['X-Forwarded-Host', { 'x-forwarded-host': 'evil.example' }],
+    ['Forwarded', { forwarded: 'host=evil.example' }],
+  ])(
+    'a write from a foreign Origin with a matching %s header still answers 403 forbidden_origin',
+    async (_name, headers) => {
+      await expectRejection(
+        await send('/api/state', {
+          method: 'POST',
+          headers: { ...json, origin: 'http://evil.example', ...headers },
+        }),
+        403,
+        'forbidden_origin',
+      );
+    },
+  );
+
+  test('a write from the own Origin with a foreign X-Forwarded-Host passes', async () => {
+    await expectPassedSecurity(
+      await send('/api/state', {
+        method: 'POST',
+        headers: {
+          ...json,
+          origin: ownOrigin,
+          'x-forwarded-host': 'evil.example',
+        },
+      }),
+    );
+  });
+
   test('a foreign Origin is rejected before the body size', async () => {
     await expectRejection(
       await send('/api/state', {
@@ -400,6 +466,176 @@ describe('AC 21: no CORS', () => {
   );
 });
 
+// SR-30: a foreign page may navigate to the UI, but must not read or hold
+// anything under /api/, GET and HEAD included.
+describe('AC 23: cross-site requests to the API (SR-30)', () => {
+  const apiReads = [
+    '/api/state',
+    '/api/config',
+    '/api/exercises',
+    '/api/entries',
+    '/api/reminders',
+    '/api/does-not-exist',
+  ];
+
+  describe.each(['cross-site', 'same-site'])('Sec-Fetch-Site %s', (site) => {
+    describe.each(['GET', 'HEAD'])('%s', (method) => {
+      test.each(apiReads)('%s answers 403 forbidden_origin', async (path) => {
+        const response = await send(path, {
+          method,
+          headers: { 'sec-fetch-site': site },
+        });
+
+        expect(response.status).toBe(403);
+        if (method === 'GET') {
+          const body = ErrorBodySchema.parse(await response.json());
+          expect(body.error.code).toBe('forbidden_origin');
+        }
+      });
+    });
+
+    test.each(['/', '/assets/index.js'])(
+      'navigating to %s still answers 200',
+      async (path) => {
+        const response = await send(path, {
+          headers: { 'sec-fetch-site': site },
+        });
+
+        expect(response.status).toBe(200);
+      },
+    );
+  });
+
+  test.each(['same-origin', 'none'])(
+    'a GET with Sec-Fetch-Site %s answers 200',
+    async (site) => {
+      const response = await send('/api/state', {
+        headers: { 'sec-fetch-site': site },
+      });
+
+      expect(response.status).toBe(200);
+    },
+  );
+
+  test('a GET without Sec-Fetch-Site answers 200', async () => {
+    expect((await send('/api/state')).status).toBe(200);
+  });
+
+  test('a cross-site GET from the own Origin answers 403 forbidden_origin', async () => {
+    await expectRejection(
+      await send('/api/state', {
+        headers: { origin: ownOrigin, 'sec-fetch-site': 'cross-site' },
+      }),
+      403,
+      'forbidden_origin',
+    );
+  });
+
+  test('a foreign Host is rejected before the cross-site check', async () => {
+    await expectRejection(
+      await send('/api/state', {
+        host: 'evil.example:4777',
+        headers: { 'sec-fetch-site': 'cross-site' },
+      }),
+      403,
+      'forbidden_host',
+    );
+  });
+
+  test('a percent-encoded /api path that routes to the API answers 403 forbidden_origin', async () => {
+    await expectRejection(
+      await send('/%61pi/state', {
+        headers: { 'sec-fetch-site': 'cross-site' },
+      }),
+      403,
+      'forbidden_origin',
+    );
+  });
+
+  test('an /api request in absolute form naming a foreign host answers 403 forbidden_origin', async () => {
+    await expectRejection(
+      await app.request(
+        new Request('http://evil.example/api/state', {
+          headers: { host: ownHost, 'sec-fetch-site': 'cross-site' },
+        }),
+      ),
+      403,
+      'forbidden_origin',
+    );
+  });
+
+  test.each([
+    ['X-Original-URL', { 'x-original-url': '/' }],
+    ['X-Rewrite-URL', { 'x-rewrite-url': '/' }],
+    ['X-Forwarded-Prefix', { 'x-forwarded-prefix': '/static' }],
+  ])(
+    'a cross-site /api request with a page path in %s still answers 403 forbidden_origin',
+    async (_name, headers) => {
+      await expectRejection(
+        await send('/api/state', {
+          headers: { 'sec-fetch-site': 'cross-site', ...headers },
+        }),
+        403,
+        'forbidden_origin',
+      );
+    },
+  );
+
+  test('a cross-site write with a JSON body answers 403 forbidden_origin', async () => {
+    await expectRejection(
+      await send('/api/entries', {
+        method: 'POST',
+        headers: { ...json, 'sec-fetch-site': 'cross-site' },
+        body: new TextEncoder().encode('{}'),
+      }),
+      403,
+      'forbidden_origin',
+    );
+  });
+});
+
+// SR-30 default-deny (GH-20 security re-review N3): outside /api/ a foreign
+// page may only navigate, so every other method is refused there too,
+// whatever path the router sees: `/%61pix` routes as `/apix`, not the API.
+describe('AC 23: cross-site requests outside the API (SR-30 default-deny)', () => {
+  const pagePaths = ['/', '/assets/index.js', '/missing.png', '/%61pix'];
+  const otherMethods = ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
+
+  describe.each(['cross-site', 'same-site'])('Sec-Fetch-Site %s', (site) => {
+    describe.each(otherMethods)('%s', (method) => {
+      test.each(pagePaths)(
+        '%s with a JSON content type answers 403 forbidden_origin',
+        async (path) => {
+          await expectRejection(
+            await send(path, {
+              method,
+              headers: { ...json, 'sec-fetch-site': site },
+            }),
+            403,
+            'forbidden_origin',
+          );
+        },
+      );
+
+      // Two checks fail at once: SR-30 refuses before the content type is
+      // looked at.
+      test.each(pagePaths)(
+        '%s without a content type answers 403 forbidden_origin',
+        async (path) => {
+          await expectRejection(
+            await send(path, {
+              method,
+              headers: { 'sec-fetch-site': site },
+            }),
+            403,
+            'forbidden_origin',
+          );
+        },
+      );
+    });
+  });
+});
+
 // Playbook: a test walks `app.routes`, so a route added later outside the
 // baseline fails here.
 describe('every registered route', () => {
@@ -449,5 +685,44 @@ describe('every registered route', () => {
         expect(body.error.code, `${method} ${path}`).toBe('forbidden_origin');
       }
     }
+  });
+
+  test('every /api route answers a cross-site Sec-Fetch-Site with 403 forbidden_origin', async () => {
+    for (const route of app.routes) {
+      const path = concretePath(route.path);
+      if (!path.startsWith('/api/')) continue;
+      const methods =
+        route.method === 'GET' ? ['GET', 'HEAD'] : methodsToTry(route.method);
+      for (const method of methods) {
+        const response = await send(path, {
+          method,
+          headers: { ...json, 'sec-fetch-site': 'cross-site' },
+        });
+
+        expect(response.status, `${method} ${path}`).toBe(403);
+        if (method !== 'HEAD') {
+          const body = ErrorBodySchema.parse(await response.json());
+          expect(body.error.code, `${method} ${path}`).toBe('forbidden_origin');
+        }
+      }
+    }
+  });
+
+  test('the walk reaches every route of this story', () => {
+    const routes = app.routes.map(({ method, path }) => `${method} ${path}`);
+
+    expect(routes).toEqual(
+      expect.arrayContaining([
+        'GET /api/state',
+        'GET /api/config',
+        'GET /api/exercises',
+        'GET /api/entries',
+        'POST /api/entries',
+        'GET /api/reminders',
+        'POST /api/reminders/:id/done',
+        'POST /api/reminders/:id/snooze',
+        'POST /api/reminders/:id/skip',
+      ]),
+    );
   });
 });

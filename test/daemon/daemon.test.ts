@@ -6,13 +6,32 @@ import { join } from 'node:path';
 
 import { afterEach, expect, test } from 'vitest';
 
-import { StateResponseSchema } from '../../src/api/contract.js';
+import {
+  ExercisesResponseSchema,
+  StateResponseSchema,
+} from '../../src/api/contract.js';
 import { startDaemon, type RunningDaemon } from '../../src/daemon/daemon.js';
+import {
+  createReminderService,
+  type ReminderService,
+} from '../../src/daemon/reminder-service.js';
+import type { Repository } from '../../src/domain/ports.js';
+import type { DataFile } from '../../src/domain/types.js';
+import { openJsonStore } from '../../src/storage/json-store.js';
+import { minutesAfter, sessionStart, testConfig } from '../helpers/app.js';
+import {
+  dataFile,
+  exercise,
+  makeTempDir,
+  removeTempDir,
+  writeDataFile,
+} from '../helpers/data-file.js';
 import { FakeClock } from '../helpers/fake-clock.js';
 import { ErrorBodySchema, securityHeaders } from '../helpers/http.js';
 
 let daemon: RunningDaemon | undefined;
 let webDist: string | undefined;
+const dataDirs: string[] = [];
 
 afterEach(async () => {
   await daemon?.stop();
@@ -20,7 +39,47 @@ afterEach(async () => {
   if (webDist !== undefined)
     await rm(webDist, { recursive: true, force: true });
   webDist = undefined;
+  for (const dataDir of dataDirs.splice(0)) await removeTempDir(dataDir);
 });
+
+interface Wiring {
+  clock: FakeClock;
+  repository: Repository;
+  reminders: ReminderService;
+}
+
+// What main.ts hands the daemon (AC 27), on a temporary data folder and a
+// fake clock instead of the user's files and the system clock.
+async function wire(data: DataFile = dataFile()): Promise<Wiring> {
+  const dataDir = await makeTempDir();
+  dataDirs.push(dataDir);
+  await writeDataFile(dataDir, data);
+  const clock = new FakeClock(sessionStart);
+  const repository = await openJsonStore({ dataDir, clock });
+  const reminders = createReminderService({
+    repository,
+    clock,
+    config: () => testConfig,
+    startedAt: clock.now(),
+  });
+  return { clock, repository, reminders };
+}
+
+async function start(
+  options: { wiring?: Wiring; staticRoot?: string } = {},
+): Promise<RunningDaemon> {
+  const { repository, reminders } = options.wiring ?? (await wire());
+  daemon = await startDaemon({
+    port: 0,
+    repository,
+    reminders,
+    config: () => testConfig,
+    ...(options.staticRoot !== undefined && {
+      staticRoot: options.staticRoot,
+    }),
+  });
+  return daemon;
+}
 
 function acceptsConnection(host: string, port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -48,9 +107,7 @@ const otherAddresses = [
 
 // SPEC §8: the daemon starts and the API answers.
 test('smoke: the started daemon answers GET /api/state per the contract, and stops', async () => {
-  const clock = new FakeClock(new Date('2026-11-19T08:00:00.000Z'));
-  const running = await startDaemon({ clock, port: 0 });
-  daemon = running;
+  const running = await start();
   const url = `http://127.0.0.1:${String(running.port)}/api/state`;
 
   const response = await fetch(url);
@@ -65,50 +122,70 @@ test('smoke: the started daemon answers GET /api/state per the contract, and sto
   await expect(fetch(url)).rejects.toThrow();
 });
 
-test('the session starts at the clock time when the daemon starts, not when asked', async () => {
-  const clock = new FakeClock(new Date('2026-11-19T08:00:00.000Z'));
-  daemon = await startDaemon({ clock, port: 0 });
-  clock.advance(2 * 60 * 60 * 1000);
+// AC 27: the session is the reminder service's, not one the daemon starts.
+test('the session starts when the reminder service was created, not when the daemon started or was asked', async () => {
+  const wiring = await wire();
+  wiring.clock.advance(5 * 60 * 1000);
+  const running = await start({ wiring });
+  wiring.clock.advance(2 * 60 * 60 * 1000);
 
   const response = await fetch(
-    `http://127.0.0.1:${String(daemon.port)}/api/state`,
+    `http://127.0.0.1:${String(running.port)}/api/state`,
   );
   const state = StateResponseSchema.parse(await response.json());
 
-  expect(new Date(state.session.startedAt)).toEqual(
-    new Date('2026-11-19T08:00:00.000Z'),
+  expect(new Date(state.session.startedAt)).toEqual(sessionStart);
+});
+
+// AC 27: npm start serves reminders.
+test('the daemon serves the reminders of the reminder service it was given', async () => {
+  const wiring = await wire(dataFile({ exercises: [exercise()] }));
+  const running = await start({ wiring });
+  wiring.clock.set(minutesAfter(sessionStart, testConfig.intervalMinutes));
+  await wiring.reminders.tick();
+
+  const response = await fetch(
+    `http://127.0.0.1:${String(running.port)}/api/state`,
   );
+  const state = StateResponseSchema.parse(await response.json());
+
+  expect(state.openReminder?.status).toBe('pending');
+});
+
+test('the daemon serves the data of the repository it was given', async () => {
+  const pushUps = exercise({ name: 'Push-ups' });
+  const running = await start({
+    wiring: await wire(dataFile({ exercises: [pushUps] })),
+  });
+
+  const response = await fetch(
+    `http://127.0.0.1:${String(running.port)}/api/exercises`,
+  );
+  const body = ExercisesResponseSchema.parse(await response.json());
+
+  expect(body.exercises.map(({ id }) => id)).toEqual([pushUps.id]);
 });
 
 test('the daemon listens on the free port it was given, not the default', async () => {
-  daemon = await startDaemon({
-    clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
-    port: 0,
-  });
+  const running = await start();
 
-  expect(daemon.port).toBeGreaterThan(0);
-  expect(daemon.port).not.toBe(4777);
+  expect(running.port).toBeGreaterThan(0);
+  expect(running.port).not.toBe(4777);
 });
 
 // AC 6: listens on 127.0.0.1 only.
 test('the daemon accepts connections on 127.0.0.1', async () => {
-  daemon = await startDaemon({
-    clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
-    port: 0,
-  });
+  const running = await start();
 
-  expect(await acceptsConnection('127.0.0.1', daemon.port)).toBe(true);
+  expect(await acceptsConnection('127.0.0.1', running.port)).toBe(true);
 });
 
 test.each(otherAddresses)(
   'the daemon refuses connections on %s',
   async (host) => {
-    daemon = await startDaemon({
-      clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
-      port: 0,
-    });
+    const running = await start();
 
-    expect(await acceptsConnection(host, daemon.port)).toBe(false);
+    expect(await acceptsConnection(host, running.port)).toBe(false);
   },
 );
 
@@ -119,13 +196,9 @@ test('the daemon serves the built UI from its static root at /', async () => {
     join(webDist, 'index.html'),
     '<!doctype html><title>DeskReps built UI</title>',
   );
-  daemon = await startDaemon({
-    clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
-    port: 0,
-    staticRoot: webDist,
-  });
+  const running = await start({ staticRoot: webDist });
 
-  const response = await fetch(`http://127.0.0.1:${String(daemon.port)}/`);
+  const response = await fetch(`http://127.0.0.1:${String(running.port)}/`);
 
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toMatch(/^text\/html/);
@@ -192,14 +265,11 @@ function errorCode(response: RawResponse): string {
 test.each(['127.0.0.1', 'localhost'])(
   'the daemon answers Host %s with the port it bound',
   async (hostname) => {
-    daemon = await startDaemon({
-      clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
-      port: 0,
-    });
+    const running = await start();
 
-    const response = await rawRequest(daemon.port, {
+    const response = await rawRequest(running.port, {
       path: '/api/state',
-      host: `${hostname}:${String(daemon.port)}`,
+      host: `${hostname}:${String(running.port)}`,
     });
 
     expect(response.status).toBe(200);
@@ -212,14 +282,11 @@ test.each([
 ])(
   'the daemon answers a Host with %s with 403 forbidden_host',
   async (_name, hostTemplate) => {
-    daemon = await startDaemon({
-      clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
-      port: 0,
-    });
+    const running = await start();
 
-    const response = await rawRequest(daemon.port, {
+    const response = await rawRequest(running.port, {
       path: '/api/state',
-      host: hostTemplate.replace('{port}', String(daemon.port)),
+      host: hostTemplate.replace('{port}', String(running.port)),
     });
 
     expect(response.status).toBe(403);
@@ -236,13 +303,9 @@ test.each(['/api/state', '/'])(
       join(webDist, 'index.html'),
       '<!doctype html><title>DeskReps built UI</title>',
     );
-    daemon = await startDaemon({
-      clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
-      port: 0,
-      staticRoot: webDist,
-    });
+    const running = await start({ staticRoot: webDist });
 
-    const response = await rawRequest(daemon.port, {
+    const response = await rawRequest(running.port, {
       path,
       headers: { origin: 'http://evil.example' },
     });
@@ -262,12 +325,9 @@ test.each(['/api/state', '/'])(
 // AC 19: node:http keeps an absolute-form request line as the path, and the
 // server must still take the own origin from the Host header.
 test('the daemon answers a write in absolute form from the Origin its URL names with 403 forbidden_origin', async () => {
-  daemon = await startDaemon({
-    clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
-    port: 0,
-  });
+  const running = await start();
 
-  const response = await rawRequest(daemon.port, {
+  const response = await rawRequest(running.port, {
     path: 'http://evil.example/api/x',
     method: 'POST',
     headers: {
@@ -282,12 +342,9 @@ test('the daemon answers a write in absolute form from the Origin its URL names 
 
 // AC 20: a chunked body announces no length, so only counting catches it.
 test('the daemon answers a chunked body over 64 KiB with 413 payload_too_large', async () => {
-  daemon = await startDaemon({
-    clock: new FakeClock(new Date('2026-11-19T08:00:00.000Z')),
-    port: 0,
-  });
+  const running = await start();
 
-  const response = await rawRequest(daemon.port, {
+  const response = await rawRequest(running.port, {
     path: '/api/state',
     method: 'POST',
     headers: { 'content-type': 'application/json' },

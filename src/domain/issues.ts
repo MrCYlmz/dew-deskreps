@@ -32,7 +32,7 @@ function unitOf(origin: string): string {
   return '';
 }
 
-// A key read from the file is cut to this many characters in a message, so
+// A key is cut to this many characters in a message, so
 // the message stays one short line.
 const MAX_KEY_LENGTH = 60;
 
@@ -46,15 +46,19 @@ export function issuePath(issue: z.core.$ZodIssue): string {
   return path.map(printableKey).join('.');
 }
 
-// Control characters would reach the terminal or the journal, and a newline
-// would split the line, so they are written as \uXXXX escapes.
 function printableKey(key: string): string {
-  const escaped = key.replaceAll(
+  const escaped = escapeControlCharacters(key);
+  return escaped.length > MAX_KEY_LENGTH
+    ? `${escaped.slice(0, MAX_KEY_LENGTH)}…`
+    : escaped;
+}
+
+// Control characters would reach the terminal or the journal, and a newline
+// would split the line, so they are written as \uXXXX escapes (A57).
+export function escapeControlCharacters(text: string): string {
+  return text.replaceAll(
     /\p{Cc}/gu,
     (character) =>
       `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
-  return escaped.length > MAX_KEY_LENGTH
-    ? `${escaped.slice(0, MAX_KEY_LENGTH)}…`
-    : escaped;
 }

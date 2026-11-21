@@ -1,16 +1,27 @@
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 
-import type { StateResponse } from './contract.js';
+import type { Config } from '../config.js';
+import {
+  RequestRefused,
+  type ReminderService,
+} from '../daemon/reminder-service.js';
+import type { Repository } from '../domain/ports.js';
+import { errorResponse } from './errors.js';
+import { registerRoutes } from './routes.js';
+import { escapeControlCharacters } from '../domain/issues.js';
 import { securityBaseline } from './security.js';
 
 export interface AppDeps {
-  startedAt: Date;
   // Read per request: with port 0 the bound port is known only after the app
   // exists.
   port: () => number;
   // Built UI (web/dist/); left out where only the API is needed.
   staticRoot?: string;
+  repository: Repository;
+  reminders: ReminderService;
+  config: () => Config;
 }
 
 export function createApp(deps: AppDeps): Hono {
@@ -19,31 +30,38 @@ export function createApp(deps: AppDeps): Hono {
   // Before every route and handler, so nothing escapes the baseline.
   app.use('*', ...securityBaseline(deps.port));
 
-  app.get('/api/state', (c) => {
-    const state: StateResponse = {
-      session: { startedAt: deps.startedAt.toISOString() },
-      pendingReminder: null,
-      nextDueAt: null,
-      meeting: { inMeeting: false },
-    };
-    return c.json(state);
-  });
+  registerRoutes(app, deps);
 
   app.all('/api/*', (c) =>
-    c.json(
-      {
-        error: {
-          code: 'not_found',
-          message: `No route for ${c.req.method} ${c.req.path}`,
-        },
-      },
-      404,
+    errorResponse(
+      c,
+      'not_found',
+      `No route for ${c.req.method} ${escapeControlCharacters(c.req.path)}`,
     ),
   );
 
   if (deps.staticRoot !== undefined) {
     app.use('*', serveStatic({ root: deps.staticRoot }));
   }
+
+  app.onError((error, c) => {
+    if (error instanceof RequestRefused) {
+      return errorResponse(c, error.code, error.message);
+    }
+    // The JSON validator's answer to a body that does not parse.
+    if (error instanceof HTTPException && error.status === 400) {
+      return errorResponse(
+        c,
+        'invalid_request',
+        'the request body is not valid JSON',
+      );
+    }
+    console.error(
+      `${c.req.method} ${escapeControlCharacters(c.req.path)} failed`,
+      error,
+    );
+    return errorResponse(c, 'internal_error', 'Internal error');
+  });
 
   return app;
 }

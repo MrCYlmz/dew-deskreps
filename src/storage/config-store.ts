@@ -21,7 +21,7 @@ import {
   statIfPresent,
   writeFileAtomic,
 } from './files.js';
-import { issuePath, plainIssueMessage } from './issues.js';
+import { issuePath, plainIssueMessage } from '../domain/issues.js';
 
 const CONFIG_FILE = 'config.json';
 
