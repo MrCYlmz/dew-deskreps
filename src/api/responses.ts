@@ -1,5 +1,13 @@
+import type { ReminderState } from '../daemon/reminder-service.js';
 import type * as Stored from '../domain/types.js';
-import type { Exercise, LogEntry, Reminder, Suggestion } from './contract.js';
+import type {
+  Exercise,
+  LogEntry,
+  Reminder,
+  StateResponse,
+  Suggestion,
+  WarningCode,
+} from './contract.js';
 
 // Stored data mapped field by field to the contract's shapes (SPEC §7), so a
 // change to the data file never changes a response unnoticed.
@@ -69,5 +77,40 @@ export function reminderResponse(reminder: Stored.Reminder): Reminder {
     ...(reminder.suggestion !== undefined && {
       suggestion: suggestionResponse(reminder.suggestion),
     }),
+  };
+}
+
+// The warnings raised so far, by their SPEC §5 code.
+const WARNING_MESSAGES = {
+  data_limit_reached:
+    'The data file holds the most reminders it can; no new reminder is created',
+  storage_write_failed: 'The data file could not be written',
+  no_tab_connected:
+    'No DeskReps tab is open; keep one open in a pinned tab to log from notifications',
+} satisfies Partial<Record<WarningCode, string>>;
+
+type RaisedWarning = keyof typeof WARNING_MESSAGES;
+
+export function stateResponse(
+  state: ReminderState,
+  liveWarnings: readonly RaisedWarning[],
+): StateResponse {
+  return {
+    session: { startedAt: state.startedAt.toISOString() },
+    openReminder:
+      state.openReminder === undefined
+        ? null
+        : reminderResponse(state.openReminder),
+    nextDueAt: state.nextDueAt?.toISOString() ?? null,
+    pause: null,
+    meeting: { inMeeting: false, since: null, source: null },
+    suggestion:
+      state.suggestion === undefined
+        ? null
+        : suggestionResponse(state.suggestion),
+    warnings: [...state.warnings, ...liveWarnings].map((code) => ({
+      code,
+      message: WARNING_MESSAGES[code],
+    })),
   };
 }

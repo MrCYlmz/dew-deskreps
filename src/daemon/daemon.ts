@@ -5,6 +5,7 @@ import { Hono } from 'hono';
 
 import { createApp } from '../api/app.js';
 import { securityBaseline } from '../api/security.js';
+import type { EventHub } from '../api/sse.js';
 import type { Config } from '../config.js';
 import type { Logger, Repository } from '../domain/ports.js';
 import type { ReminderService } from './reminder-service.js';
@@ -15,6 +16,7 @@ const HOSTNAME = '127.0.0.1';
 export interface Services {
   repository: Repository;
   reminders: ReminderService;
+  events: EventHub;
 }
 
 export interface BindOptions {
@@ -87,6 +89,7 @@ export async function bindDaemon(options: BindOptions): Promise<BoundDaemon> {
         }),
         repository: services.repository,
         reminders: services.reminders,
+        events: services.events,
         config: options.config,
         logger: options.logger,
       });
@@ -112,6 +115,7 @@ export async function startDaemon(
   daemon.serve({
     repository: options.repository,
     reminders: options.reminders,
+    events: options.events,
   });
   return daemon;
 }

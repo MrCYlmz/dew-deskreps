@@ -11,9 +11,11 @@ import {
 import type { Logger, Repository } from '../domain/ports.js';
 import { describeForLog } from '../storage/errors.js';
 import { errorResponse } from './errors.js';
+import { stateResponse } from './responses.js';
 import { registerRoutes } from './routes.js';
 import { escapeControlCharacters } from '../domain/issues.js';
 import { securityBaseline } from './security.js';
+import type { EventHub } from './sse.js';
 
 export interface AppDeps {
   // Read per request: with port 0 the bound port is known only after the app
@@ -23,6 +25,7 @@ export interface AppDeps {
   staticRoot?: string;
   repository: Repository;
   reminders: ReminderService;
+  events: EventHub;
   config: () => Config;
   logger: Logger;
 }
@@ -33,7 +36,10 @@ export function createApp(deps: AppDeps): Hono {
   // Before every route and handler, so nothing escapes the baseline.
   app.use('*', ...securityBaseline(deps.port));
 
-  registerRoutes(app, deps);
+  const { reminders, events } = deps;
+  const state = () => stateResponse(reminders.state(), events.warnings());
+  events.readStateFrom(state);
+  registerRoutes(app, { ...deps, state });
 
   app.all('/api/*', (c) =>
     errorResponse(

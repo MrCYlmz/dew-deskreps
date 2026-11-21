@@ -1,5 +1,6 @@
 import type { EventEmitter } from 'node:events';
 
+import { createEventHub } from '../api/sse.js';
 import { STOP_WRITE_WAIT_MS } from '../config.js';
 import { escapeControlCharacters } from '../domain/issues.js';
 import type { Clock, Logger, Repository } from '../domain/ports.js';
@@ -159,13 +160,15 @@ async function run(
 
     if (missing) await saveConfig(paths.configDir, config);
     const repository = await openJsonStore({ dataDir: paths.dataDir, clock });
+    const events = createEventHub({ clock });
     const reminders = createReminderService({
       repository,
       clock,
       config: () => config,
       startedAt: clock.now(),
+      events,
     });
-    daemon.serve({ repository, reminders });
+    daemon.serve({ repository, reminders, events });
     const stopScheduler = startScheduler({ clock, reminders, logger });
     logger.info(`listening on http://127.0.0.1:${String(daemon.port)}`);
     return { daemon, repository, stopScheduler };

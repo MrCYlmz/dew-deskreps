@@ -21,34 +21,28 @@ import {
   type SkipResponse,
   type SnoozeResponse,
   type StateResponse,
-  type WarningCode,
 } from './contract.js';
 import {
   entryResponse,
   exerciseResponse,
   reminderResponse,
-  suggestionResponse,
 } from './responses.js';
+import type { EventHub } from './sse.js';
 import { plainMessages, rejectInvalid } from './validation.js';
 
 export interface RouteDeps {
   repository: Repository;
   reminders: ReminderService;
+  events: EventHub;
   config: () => Config;
+  state: () => StateResponse;
 }
-
-// The warnings this story raises, by their SPEC §5 code.
-const WARNING_MESSAGES = {
-  data_limit_reached:
-    'The data file holds the most reminders it can; no new reminder is created',
-  storage_write_failed: 'The data file could not be written',
-} satisfies Partial<Record<WarningCode, string>>;
 
 // SPEC §7. Path ids are checked before the body, the body before anything
 // the service checks (AC 21).
 export function registerRoutes(
   app: Hono,
-  { repository, reminders, config }: RouteDeps,
+  { repository, reminders, events, config, state }: RouteDeps,
 ): void {
   const reminderId = zValidator(
     'param',
@@ -58,27 +52,11 @@ export function registerRoutes(
   );
 
   app.get('/api/state', (c) => {
-    const state = reminders.state();
-    const body: StateResponse = {
-      session: { startedAt: state.startedAt.toISOString() },
-      openReminder:
-        state.openReminder === undefined
-          ? null
-          : reminderResponse(state.openReminder),
-      nextDueAt: state.nextDueAt?.toISOString() ?? null,
-      pause: null,
-      meeting: { inMeeting: false, since: null, source: null },
-      suggestion:
-        state.suggestion === undefined
-          ? null
-          : suggestionResponse(state.suggestion),
-      warnings: state.warnings.map((code) => ({
-        code,
-        message: WARNING_MESSAGES[code],
-      })),
-    };
+    const body: StateResponse = state();
     return c.json(body);
   });
+
+  app.get('/api/events', (c) => events.connect(c));
 
   app.get('/api/config', (c) => {
     const body: ConfigResponse = config();
