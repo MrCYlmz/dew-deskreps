@@ -28,7 +28,6 @@ const specDefaults: Config = {
   snoozeMinutes: 10,
   nagRepeatMinutes: 5,
   maxNags: 3,
-  streakMinReminders: 3,
   skipReasons: ['tired', 'busy', 'injury', 'meeting'],
   sound: { enabled: true, volume: 0.8 },
   meetings: {
@@ -182,7 +181,6 @@ describe('ranges and integers (AC 13, 14)', () => {
     ['snoozeMinutes', 1, 120, true],
     ['nagRepeatMinutes', 1, 60, true],
     ['maxNags', 0, 10, true],
-    ['streakMinReminders', 1, 24, true],
     ['sound.volume', 0, 1, false],
     ['meetings.resumeDelayMinutes', 0, 30, true],
     ['meetings.mic.pollSeconds', 5, 300, true],
@@ -430,6 +428,74 @@ describe('unknown and retired keys (AC 14, A15, A44)', () => {
     const error = await loadRefusal();
 
     expect(error.message).toContain('workHours');
+  });
+});
+
+describe('streakMinReminders is a retired key (GH-27 AC 9, 10, A44)', () => {
+  test('the defaults for a missing config.json do not hold streakMinReminders', async () => {
+    const { config } = await loadConfig(configDir);
+    await saveConfig(configDir, config);
+
+    expect(config).not.toHaveProperty('streakMinReminders');
+    expect(await readConfigFile()).not.toHaveProperty('streakMinReminders');
+  });
+
+  test.each([
+    ['its old default', 3],
+    ['a value outside its old range', 99],
+    ['a fraction', 2.5],
+    ['a string', 'three'],
+    ['null', null],
+    ['an object', { min: 3 }],
+  ])(
+    'a config.json holding it with %s loads and drops the key',
+    async (_name, value) => {
+      await writeConfigFile({ intervalMinutes: 30, streakMinReminders: value });
+
+      const loaded = await loadConfig(configDir);
+
+      expect(loaded).toEqual({
+        config: { ...specDefaults, intervalMinutes: 30 },
+        missing: false,
+      });
+      expect(loaded.config).not.toHaveProperty('streakMinReminders');
+    },
+  );
+
+  test('a config.json written with the old full defaults loads to the current defaults', async () => {
+    await writeConfigFile({ ...specDefaults, streakMinReminders: 3 });
+
+    expect(await loadConfig(configDir)).toEqual({
+      config: specDefaults,
+      missing: false,
+    });
+  });
+
+  test('another unknown key next to it still refuses, naming that key', async () => {
+    await writeConfigFile({ streakMinReminders: 3, streakMinReminder: 3 });
+
+    const error = await loadRefusal();
+
+    expect(error.message).toMatch(/^config\.json: /);
+    expect(error.message).toContain('streakMinReminder');
+    expect(error.message).not.toContain('streakMinReminders');
+  });
+
+  test('the same name nested under another field is unknown and refuses', async () => {
+    await writeConfigFile({ meetings: { streakMinReminders: 3 } });
+
+    const error = await loadRefusal();
+
+    expect(error.message).toContain('meetings.streakMinReminders');
+  });
+
+  test('saving a config that holds it is rejected as an unknown key', async () => {
+    const error = await saveRejection({
+      ...specDefaults,
+      streakMinReminders: 3,
+    });
+
+    expect(error.message).toContain('streakMinReminders');
   });
 });
 

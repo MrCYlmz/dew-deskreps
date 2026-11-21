@@ -57,7 +57,7 @@ const SEED_EXERCISES: Pick<
 // Any of these means the user had data here: a missing data.json is then
 // never a first run (§3.5).
 const LEFTOVER_FILE = new RegExp(
-  `^${escapeDots(DATA_FILE)}\\.(bak\\.\\d+|before-import-.*|before-migration-.*|invalid-.*)$`,
+  `^${escapeDots(DATA_FILE)}\\.(bak\\.\\d+|before-migration-.*|invalid-.*)$`,
 );
 const SET_ASIDE_FILE = new RegExp(
   `^${escapeDots(DATA_FILE)}\\.invalid-\\d{8}T\\d{6}Z(-\\d+)?$`,
