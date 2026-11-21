@@ -31,7 +31,11 @@ async function open(): Promise<TestApp> {
   harness = await openTestApp({
     data: dataFile({ exercises: [exercise()] }),
   });
-  startScheduler({ clock: harness.clock, reminders: harness.reminders });
+  startScheduler({
+    clock: harness.clock,
+    reminders: harness.reminders,
+    logger: harness.logger,
+  });
   return harness;
 }
 
