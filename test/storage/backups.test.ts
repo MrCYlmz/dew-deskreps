@@ -8,7 +8,14 @@ import {
 } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  expectTypeOf,
+  test,
+} from 'vitest';
 
 import type { Repository } from '../../src/domain/ports.js';
 import { writeExtraBackup } from '../../src/storage/backups.js';
@@ -240,40 +247,44 @@ describe('daily backups (AC 11)', () => {
   );
 });
 
-describe('extra backups (AC 12)', () => {
-  test('a rotation never deletes before-import or before-migration backups', async () => {
+describe('extra backups (A13)', () => {
+  test('a rotation never deletes a before-migration backup', async () => {
     await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
     await writeGenerations(7, yesterday);
-    const extras = [
-      'data.json.before-import-20250101T000000Z',
-      'data.json.before-migration-20250101T000000Z',
-    ];
-    for (const name of extras) {
-      await writeFile(join(dataDir, name), name, { mode: 0o600 });
-    }
+    const extra = 'data.json.before-migration-20250101T000000Z';
+    await writeFile(join(dataDir, extra), extra, { mode: 0o600 });
     const repository = await openJsonStore({ dataDir, clock });
 
     await repository.update(addEntry);
 
-    for (const name of extras) {
-      expect(await readFile(join(dataDir, name), 'utf8')).toBe(name);
-    }
+    expect(await readFile(join(dataDir, extra), 'utf8')).toBe(extra);
   });
 
-  test('the before-import helper copies data.json to data.json.before-import-<ts> with mode 0600', async () => {
+  test('the extra backup helper copies data.json to data.json.before-migration-<ts> with mode 0600', async () => {
     await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
     const original = await currentFile();
 
     const written = await writeExtraBackup(
       dataDir,
-      'before-import',
+      'before-migration',
       new Date('2026-11-20T09:15:30.000Z'),
     );
 
-    const expected = join(dataDir, 'data.json.before-import-20261120T091530Z');
+    const expected = join(
+      dataDir,
+      'data.json.before-migration-20261120T091530Z',
+    );
     expect(written).toBe(expected);
     expect(await readFile(expected, 'utf8')).toBe(original);
     expect(await modeOf(expected)).toBe(0o600);
     expect(await currentFile()).toBe(original);
+  });
+
+  // GH-27 AC 12: the before-import backup is retired with FR-26; checked by
+  // npm run typecheck.
+  test('the migration backup is the only extra backup kind', () => {
+    expectTypeOf(writeExtraBackup)
+      .parameter(1)
+      .toEqualTypeOf<'before-migration'>();
   });
 });
