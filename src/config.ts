@@ -7,7 +7,6 @@ export const DEFAULT_INTERVAL_MINUTES = 60;
 export const DEFAULT_SNOOZE_MINUTES = 10;
 export const DEFAULT_NAG_REPEAT_MINUTES = 5;
 export const DEFAULT_MAX_NAGS = 3;
-export const DEFAULT_STREAK_MIN_REMINDERS = 3;
 export const DEFAULT_SKIP_REASONS = ['tired', 'busy', 'injury', 'meeting'];
 export const DEFAULT_SOUND_ENABLED = true;
 export const DEFAULT_SOUND_VOLUME = 0.8;
@@ -30,7 +29,7 @@ export const SET_ASIDE_INVALID_FILES = 5;
 
 // Dot paths of keys a later version removed or renamed: dropped on load so an
 // upgrade never refuses the start (A44).
-export const RETIRED_CONFIG_KEYS: readonly string[] = [];
+export const RETIRED_CONFIG_KEYS: readonly string[] = ['streakMinReminders'];
 
 function boundedInteger(min: number, max: number) {
   const range = `must be between ${String(min)} and ${String(max)}`;
@@ -63,7 +62,6 @@ export const ConfigSchema = z.strictObject({
   snoozeMinutes: boundedInteger(1, 120),
   nagRepeatMinutes: boundedInteger(1, 60),
   maxNags: boundedInteger(0, 10),
-  streakMinReminders: boundedInteger(1, 24),
   skipReasons: z.array(plainText(1, 40)).max(10),
   sound: z.strictObject({
     enabled: z.boolean(),
@@ -84,7 +82,6 @@ export const DEFAULT_CONFIG: Config = {
   snoozeMinutes: DEFAULT_SNOOZE_MINUTES,
   nagRepeatMinutes: DEFAULT_NAG_REPEAT_MINUTES,
   maxNags: DEFAULT_MAX_NAGS,
-  streakMinReminders: DEFAULT_STREAK_MIN_REMINDERS,
   skipReasons: DEFAULT_SKIP_REASONS,
   sound: { enabled: DEFAULT_SOUND_ENABLED, volume: DEFAULT_SOUND_VOLUME },
   meetings: {
