@@ -57,19 +57,20 @@ describe('scheduler tick', () => {
   });
 
   test('a due time between two ticks fires at the next tick, scheduled for the due time', async () => {
-    const { clock, reminders, stored } = await open(
-      new Date('2026-11-19T08:00:05.000Z'),
-    );
+    const { clock, reminders, stored } = await open();
+    // Starting the scheduler 10 s after the session start puts its ticks on
+    // 08:59:55 and 09:00:10, either side of the 09:00:00 due time.
+    clock.advance(10_000);
     startScheduler({ clock, reminders });
 
     await clock.runFor(61 * MINUTE);
 
     const [fired] = (await stored()).reminders;
     expect(instant(fired?.scheduledFor)).toBe(
-      Date.parse('2026-11-19T09:00:05.000Z'),
+      Date.parse('2026-11-19T09:00:00.000Z'),
     );
     expect(instant(fired?.firedAt)).toBe(
-      Date.parse('2026-11-19T09:00:20.000Z'),
+      Date.parse('2026-11-19T09:00:10.000Z'),
     );
   });
 
