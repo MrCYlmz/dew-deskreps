@@ -662,7 +662,6 @@ export function createReminderService({
       resumedListeners.push(listener);
     },
 
-    // No client can be connected yet, so nothing is published (AC 16).
     markOpenRemindersMissed: (at) =>
       serialized(async () => {
         await markMissed(at);

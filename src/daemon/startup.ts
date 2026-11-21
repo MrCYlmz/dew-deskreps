@@ -171,6 +171,8 @@ async function run(
       events,
     });
     // FR-27: before a held request is answered and before the first tick.
+    // Its state event reaches nobody (AC 16): the hub has no client and no
+    // state reader until `daemon.serve`.
     await reminders.markOpenRemindersMissed(startedAt);
     daemon.serve({ repository, reminders, events });
     const stopScheduler = startScheduler({ clock, reminders, logger });
