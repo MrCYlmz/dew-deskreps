@@ -37,6 +37,7 @@ import {
   clearForeignOwners,
   reportForeignOwner,
 } from '../helpers/foreign-owner.js';
+import { holdDataWrites, releaseHeldWrites } from '../helpers/held-writes.js';
 import {
   acceptsConnection,
   errorCode,
@@ -46,7 +47,10 @@ import { RecordingLogger } from '../helpers/recording-logger.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const { withForeignOwners } = await import('../helpers/foreign-owner.js');
-  return withForeignOwners(await importOriginal<typeof FsPromises>());
+  const { withHeldWrites } = await import('../helpers/held-writes.js');
+  return withHeldWrites(
+    withForeignOwners(await importOriginal<typeof FsPromises>()),
+  );
 });
 
 // SPEC §3.5 startup order, one daemon and config file; §2 lock and logs;
@@ -102,6 +106,7 @@ beforeEach(() => {
 afterEach(async () => {
   vi.restoreAllMocks();
   clearForeignOwners();
+  releaseHeldWrites();
   for (const watcher of watchers.splice(0)) watcher.close();
   // A daemon a test left running is stopped before its folders go.
   for (const { run, process: daemonProcess } of running.splice(0)) {
@@ -976,6 +981,49 @@ describe('a clean stop with tabs connected (GH-22 AC 12)', () => {
 
     expect(await started.run.exited).toBe(0);
     await Promise.all(tabs.map(({ ended }) => ended));
+  });
+
+  // Fix round 1, m2: the streams close first, not after the pending writes.
+  test('the streams end while a write queued before the signal is still pending', async () => {
+    const where = await folders();
+    const pushUps = exercise();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [pushUps] }));
+    const started = await startLoaded(where);
+    const tabs = [
+      await connectTab(started.port),
+      await connectTab(started.port),
+    ];
+    let endedCount = 0;
+    for (const { ended } of tabs) {
+      void ended.then(() => {
+        endedCount++;
+      });
+    }
+    const held = holdDataWrites();
+    const posted = fetch(url(started.port, '/api/entries'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        entries: [{ exerciseId: pushUps.id, amount: 17 }],
+      }),
+    }).catch(() => undefined);
+    await held.reached;
+
+    started.process.emit('SIGTERM');
+
+    await vi.waitFor(
+      () => {
+        expect(endedCount).toBe(tabs.length);
+      },
+      { timeout: 2000 },
+    );
+    held.release();
+    expect(await started.run.exited).toBe(0);
+    await posted;
+    const stored = DataFileSchema.parse(
+      JSON.parse(await readFile(join(where.dataDir, 'data.json'), 'utf8')),
+    );
+    expect(stored.entries.map(({ amount }) => amount)).toEqual([17]);
   });
 
   test('after a stop with tabs connected no timer is left on the clock', async () => {

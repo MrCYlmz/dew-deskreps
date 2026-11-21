@@ -190,3 +190,64 @@ describe('AC 10: what the hub offers #4 through the LiveUpdates port', () => {
     expect(await warningCodes(app)).toEqual([]);
   });
 });
+
+// Fix round 1, B1: a HEAD request is not a tab (SR-3, FR-9).
+describe('HEAD /api/events and the no-tab warning', () => {
+  function head(app: TestApp): Promise<Response> {
+    return app.send('/api/events', {
+      method: 'HEAD',
+      headers: { 'sec-fetch-site': 'same-origin' },
+    });
+  }
+
+  test('a HEAD request within the grace period does not keep the warning away', async () => {
+    const app = await open();
+    await head(app);
+
+    await app.clock.runFor(GRACE_MS);
+
+    expect(await warningCodes(app)).toEqual(['no_tab_connected']);
+  });
+
+  test('a HEAD request does not clear the warning', async () => {
+    const app = await open();
+    await app.clock.runFor(GRACE_MS);
+
+    await head(app);
+
+    expect(await warningCodes(app)).toEqual(['no_tab_connected']);
+  });
+});
+
+// Fix round 1, m1: the clean stop (AC 12) closes the hub, and nothing opens
+// a stream after it.
+describe('a closed hub', () => {
+  test('close ends every open stream and leaves no client', async () => {
+    const app = await open();
+    const first = await connectTab(app);
+    const second = await connectTab(app);
+
+    app.events.close();
+
+    await expect(first.next()).rejects.toThrow('the event stream ended');
+    await expect(second.next()).rejects.toThrow('the event stream ended');
+    expect(app.events.hasClients()).toBe(false);
+  });
+
+  test('a stream requested after close is not opened', async () => {
+    // Without the scheduler, so every timer left would be the hub's.
+    const app = await openTestApp({
+      data: dataFile({ exercises: [exercise()] }),
+    });
+    harness = app;
+    app.events.close();
+
+    const stream = await openEventStream(app);
+    streams.push(stream);
+    await settle();
+
+    expect(app.events.hasClients()).toBe(false);
+    expect(app.clock.intervals()).toEqual([]);
+    await expect(stream.next()).rejects.toThrow('the event stream ended');
+  });
+});

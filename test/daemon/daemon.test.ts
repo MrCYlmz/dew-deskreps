@@ -63,7 +63,7 @@ async function wire(data: DataFile = dataFile()): Promise<Wiring> {
   await writeDataFile(dataDir, data);
   const clock = new FakeClock(sessionStart);
   const repository = await openJsonStore({ dataDir, clock });
-  const events = createEventHub({ clock, logger: new RecordingLogger() });
+  const events = createEventHub({ clock });
   const reminders = createReminderService({
     repository,
     clock,
@@ -346,4 +346,17 @@ test('the daemon streams GET /api/events and frees the stream when the client di
   await vi.waitFor(() => {
     expect(wiring.events.hasClients()).toBe(false);
   });
+});
+
+// Fix round 1, B1, over a real socket: the server never aborts a finished
+// HEAD response, so a HEAD that opened a stream would hold its slot for good.
+test('HEAD requests to /api/events open no stream on the running daemon', async () => {
+  const wiring = await wire();
+  const running = await start({ wiring });
+
+  for (let index = 0; index < 8; index++) {
+    await rawRequest(running.port, { path: '/api/events', method: 'HEAD' });
+  }
+
+  expect(wiring.events.hasClients()).toBe(false);
 });

@@ -320,3 +320,39 @@ describe('AC 6: at most 8 streams (SR-6)', () => {
     expect(app.events.hasClients()).toBe(true);
   });
 });
+
+// Fix round 1, B1: HEAD never changes state (SR-3), so it opens no stream.
+describe('HEAD /api/events', () => {
+  function head(app: TestApp): Promise<Response> {
+    return app.send('/api/events', {
+      method: 'HEAD',
+      headers: { 'sec-fetch-site': 'same-origin' },
+    });
+  }
+
+  test('a HEAD request takes no stream: after 8 of them, 8 tabs still connect', async () => {
+    const app = await open();
+    for (let index = 0; index < MAX_STREAMS; index++) await head(app);
+
+    const opened = await tabs(app, MAX_STREAMS);
+
+    expect(opened).toHaveLength(MAX_STREAMS);
+  });
+
+  test('a HEAD request starts no timer', async () => {
+    const app = await open();
+    const before = app.clock.intervals().sort();
+
+    await head(app);
+
+    expect(app.clock.intervals().sort()).toEqual(before);
+  });
+
+  test('a HEAD request is no connected client', async () => {
+    const app = await open();
+
+    await head(app);
+
+    expect(app.events.hasClients()).toBe(false);
+  });
+});
