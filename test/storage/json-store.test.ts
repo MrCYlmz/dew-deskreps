@@ -222,10 +222,22 @@ describe('loading (AC 6–9)', () => {
     expect(repository.data().exercises).toHaveLength(5);
   });
 
+  // GH-27 AC 12: the before-import backup is retired (SPEC A13, §3.5).
+  test('a retired before-import file alone is no backup: the first run still seeds', async () => {
+    await writeFile(
+      join(dataDir, 'data.json.before-import-20261101T080000Z'),
+      'kept',
+      { mode: 0o600 },
+    );
+
+    const repository = await open();
+
+    expect(repository.data().exercises).toHaveLength(5);
+  });
+
   test.each([
     'data.json.bak.1',
     'data.json.bak.4',
-    'data.json.before-import-20261101T080000Z',
     'data.json.before-migration-20261101T080000Z',
     'data.json.invalid-20261101T080000Z',
   ])(
@@ -310,7 +322,6 @@ describe('loading (AC 6–9)', () => {
     ];
     const backups = [
       'data.json.bak.1',
-      'data.json.before-import-20250101T000000Z',
       'data.json.before-migration-20250101T000000Z',
     ];
     for (const name of [...older, ...backups]) {
