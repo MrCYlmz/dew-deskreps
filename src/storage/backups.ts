@@ -64,11 +64,11 @@ export async function rotateDailyBackups(
   await moveIntoPlace(copy, newest);
 }
 
-// A13: copies data.json before an import or a migration. The daemon never
-// deletes these, so an existing one is never replaced either.
+// A13: copies data.json before a migration. The daemon never deletes these,
+// so an existing one is never replaced either.
 export async function writeExtraBackup(
   dataDir: string,
-  kind: 'before-import' | 'before-migration',
+  kind: 'before-migration',
   now: Date,
 ): Promise<string> {
   const backup = join(dataDir, `${DATA_FILE}.${kind}-${fileStamp(now)}`);
