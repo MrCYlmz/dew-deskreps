@@ -1,4 +1,4 @@
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { z } from 'zod';
@@ -17,6 +17,7 @@ import {
 import {
   PRIVATE_DIRECTORY_MODE,
   PRIVATE_FILE_MODE,
+  claimDirectory,
   claimPrivate,
   statIfPresent,
   writeFileAtomic,
@@ -96,12 +97,7 @@ export async function saveConfig(
   }
   const configPath = join(configDir, CONFIG_FILE);
   try {
-    await mkdir(configDir, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
-    await claimPrivate(
-      configDir,
-      await stat(configDir),
-      PRIVATE_DIRECTORY_MODE,
-    );
+    await claimDirectory(configDir);
     // Indented: the user may edit the file by hand.
     await writeFileAtomic(
       configPath,

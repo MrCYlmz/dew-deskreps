@@ -7,7 +7,7 @@ import {
   RequestRefused,
   type ReminderService,
 } from '../daemon/reminder-service.js';
-import type { Repository } from '../domain/ports.js';
+import type { Logger, Repository } from '../domain/ports.js';
 import { errorResponse } from './errors.js';
 import { registerRoutes } from './routes.js';
 import { escapeControlCharacters } from '../domain/issues.js';
@@ -22,6 +22,8 @@ export interface AppDeps {
   repository: Repository;
   reminders: ReminderService;
   config: () => Config;
+  // Left out where internal errors need not be logged.
+  logger?: Logger;
 }
 
 export function createApp(deps: AppDeps): Hono {
@@ -56,9 +58,8 @@ export function createApp(deps: AppDeps): Hono {
         'the request body is not valid JSON',
       );
     }
-    console.error(
-      `${c.req.method} ${escapeControlCharacters(c.req.path)} failed`,
-      error,
+    deps.logger?.error(
+      `${c.req.method} ${c.req.path} failed: ${error.name}: ${error.message}`,
     );
     return errorResponse(c, 'internal_error', 'Internal error');
   });

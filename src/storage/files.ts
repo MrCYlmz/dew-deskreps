@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import { chmod, open, rename, rm, stat } from 'node:fs/promises';
+import { chmod, mkdir, open, rename, rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { LoadRefusedError } from './errors.js';
@@ -35,6 +35,12 @@ export async function claimPrivate(
     );
   }
   if ((stats.mode & 0o077) !== 0) await chmod(path, mode);
+}
+
+// SR-14: creates a missing folder 0700 and claims an existing one.
+export async function claimDirectory(path: string): Promise<void> {
+  await mkdir(path, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
+  await claimPrivate(path, await stat(path), PRIVATE_DIRECTORY_MODE);
 }
 
 // SR-15, A41: a temp file with a random suffix in the same folder, so a temp

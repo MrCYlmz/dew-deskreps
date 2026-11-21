@@ -28,6 +28,11 @@ export const SCHEDULER_TICK_MS = 15_000;
 export const DAILY_BACKUPS = 7;
 export const SET_ASIDE_INVALID_FILES = 5;
 
+// Fixed values of SPEC §2 logs and the clean stop (decision Q4).
+export const LOG_ROTATE_BYTES = 1024 * 1024;
+export const LOG_FILES = 3;
+export const STOP_WRITE_WAIT_MS = 5_000;
+
 // Dot paths of keys a later version removed or renamed: dropped on load so an
 // upgrade never refuses the start (A44).
 export const RETIRED_CONFIG_KEYS: readonly string[] = ['streakMinReminders'];
