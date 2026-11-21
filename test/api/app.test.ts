@@ -4,65 +4,155 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
-import { createApp } from '../../src/api/app.js';
 import { StateResponseSchema } from '../../src/api/contract.js';
-import { appPort, daemonRequest, ErrorBodySchema } from '../helpers/http.js';
+import {
+  expectError,
+  minutesAfter,
+  openTestApp,
+  sessionStart,
+  type TestApp,
+} from '../helpers/app.js';
+import { dataFile, exercise } from '../helpers/data-file.js';
 
-const startedAt = new Date('2026-11-19T08:15:00.000Z');
+let harness: TestApp | undefined;
 
-describe('GET /api/state', () => {
-  test('answers 200 with a body that matches the contract', async () => {
-    const app = createApp({ startedAt, port: () => appPort });
-
-    const response = await app.request(daemonRequest('/api/state'));
-
-    expect(response.status).toBe(200);
-    expect(StateResponseSchema.safeParse(await response.json()).success).toBe(
-      true,
-    );
-  });
-
-  test('reports the session start time', async () => {
-    const app = createApp({ startedAt, port: () => appPort });
-
-    const response = await app.request(daemonRequest('/api/state'));
-    const state = StateResponseSchema.parse(await response.json());
-
-    expect(new Date(state.session.startedAt)).toEqual(startedAt);
-  });
-
-  test('has no pending reminder, no next due time and no meeting yet', async () => {
-    const app = createApp({ startedAt, port: () => appPort });
-
-    const response = await app.request(daemonRequest('/api/state'));
-    const state = StateResponseSchema.parse(await response.json());
-
-    expect(state.pendingReminder).toBeNull();
-    expect(state.nextDueAt).toBeNull();
-    expect(state.meeting).toEqual({ inMeeting: false });
-  });
+afterEach(async () => {
+  await harness?.close();
+  harness = undefined;
 });
 
-describe('unknown API routes', () => {
+async function open(staticRoot?: string): Promise<TestApp> {
+  harness = await openTestApp({
+    data: dataFile({ exercises: [exercise()] }),
+    ...(staticRoot !== undefined && { staticRoot }),
+  });
+  return harness;
+}
+
+describe('unknown API routes (AC 26)', () => {
   test.each(['/api/does-not-exist', '/api/state/extra', '/api/'])(
-    '%s answers 404 with the error shape',
+    'GET %s answers 404 not_found in the contract error shape',
     async (path) => {
-      const app = createApp({ startedAt, port: () => appPort });
+      const app = await open();
 
-      const response = await app.request(daemonRequest(path));
+      const response = await app.send(path);
 
-      expect(response.status).toBe(404);
       expect(response.headers.get('content-type')).toMatch(
         /^application\/json/,
       );
-      expect(ErrorBodySchema.safeParse(await response.json()).success).toBe(
-        true,
+      await expectError(response, 404, 'not_found');
+    },
+  );
+
+  test.each(['POST', 'PUT', 'PATCH', 'DELETE'])(
+    '%s to an unknown /api route answers 404 not_found after passing the security checks',
+    async (method) => {
+      const app = await open();
+
+      await expectError(
+        await app.send('/api/does-not-exist', { method, body: {} }),
+        404,
+        'not_found',
+      );
+    },
+  );
+
+  test('a write to an unknown /api route from a foreign origin is refused by the security checks first', async () => {
+    const app = await open();
+
+    await expectError(
+      await app.send('/api/does-not-exist', {
+        method: 'POST',
+        body: {},
+        headers: { origin: 'http://evil.example' },
+      }),
+      403,
+      'forbidden_origin',
+    );
+  });
+
+  test.each([
+    ['PUT', '/api/state'],
+    ['DELETE', '/api/entries'],
+    ['POST', '/api/exercises'],
+    ['PUT', '/api/config'],
+  ])(
+    '%s %s, a method the route does not have, answers 404 not_found',
+    async (method, path) => {
+      const app = await open();
+
+      await expectError(
+        await app.send(path, { method, body: {} }),
+        404,
+        'not_found',
       );
     },
   );
 });
 
-// AC 6: in production the app serves the built UI (web/dist/) at `/`.
+// SR-3: a navigation or a prefetch must never act on a reminder.
+describe('GET and HEAD never change state (AC 22)', () => {
+  const firstDue = minutesAfter(sessionStart, 60);
+
+  test.each(['GET', 'HEAD'])(
+    '%s on every GET route leaves the data file and the state as they were',
+    async (method) => {
+      const app = await open();
+      // The first reminder is due but no tick ran, so a request that ticked
+      // or wrote would show in the state or the data file.
+      app.clock.set(minutesAfter(firstDue, 10));
+      const before = await app.storedText();
+      const stateBefore = await app.state();
+      const getPaths = app.app.routes
+        .filter((route) => route.method === 'GET')
+        .map((route) => route.path)
+        .filter((path) => path.startsWith('/api/') && !path.includes('*'));
+      expect(getPaths).toEqual(
+        expect.arrayContaining([
+          '/api/state',
+          '/api/config',
+          '/api/exercises',
+          '/api/entries',
+          '/api/reminders',
+        ]),
+      );
+
+      for (const path of getPaths) {
+        const response = await app.send(path, { method });
+        expect(response.status, `${method} ${path}`).toBe(200);
+      }
+
+      expect(await app.storedText()).toBe(before);
+      expect(await app.state()).toEqual(stateBefore);
+      expect(stateBefore.openReminder).toBeNull();
+    },
+  );
+
+  test.each(['done', 'snooze', 'skip'])(
+    'GET and HEAD on the %s route answer 404 and leave the reminder open',
+    async (action) => {
+      const app = await open();
+      app.clock.set(firstDue);
+      await app.reminders.tick();
+      const fired = (await app.state()).openReminder;
+      if (fired === null) throw new Error('no reminder fired');
+      const before = await app.storedText();
+
+      for (const method of ['GET', 'HEAD']) {
+        const response = await app.send(
+          `/api/reminders/${fired.id}/${action}`,
+          { method },
+        );
+        expect(response.status, method).toBe(404);
+      }
+
+      expect(await app.storedText()).toBe(before);
+      expect((await app.state()).openReminder).toEqual(fired);
+    },
+  );
+});
+
+// AC 6 of GH-1: in production the app serves the built UI (web/dist/) at `/`.
 describe('built UI', () => {
   let webDist: string;
 
@@ -81,13 +171,9 @@ describe('built UI', () => {
   });
 
   test('/ answers with index.html from the static root', async () => {
-    const app = createApp({
-      startedAt,
-      port: () => appPort,
-      staticRoot: webDist,
-    });
+    const app = await open(webDist);
 
-    const response = await app.request(daemonRequest('/'));
+    const response = await app.send('/');
 
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toMatch(/^text\/html/);
@@ -95,13 +181,9 @@ describe('built UI', () => {
   });
 
   test('built assets are served as JavaScript', async () => {
-    const app = createApp({
-      startedAt,
-      port: () => appPort,
-      staticRoot: webDist,
-    });
+    const app = await open(webDist);
 
-    const response = await app.request(daemonRequest('/assets/index.js'));
+    const response = await app.send('/assets/index.js');
 
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toMatch(
@@ -111,20 +193,15 @@ describe('built UI', () => {
   });
 
   test('the API still answers next to the built UI', async () => {
-    const app = createApp({
-      startedAt,
-      port: () => appPort,
-      staticRoot: webDist,
-    });
+    const app = await open(webDist);
 
-    const state = await app.request(daemonRequest('/api/state'));
-    const unknown = await app.request(daemonRequest('/api/does-not-exist'));
+    const state = await app.send('/api/state');
+    const unknown = await app.send('/api/does-not-exist');
 
     expect(state.status).toBe(200);
     expect(StateResponseSchema.safeParse(await state.json()).success).toBe(
       true,
     );
-    expect(unknown.status).toBe(404);
-    expect(ErrorBodySchema.safeParse(await unknown.json()).success).toBe(true);
+    await expectError(unknown, 404, 'not_found');
   });
 });

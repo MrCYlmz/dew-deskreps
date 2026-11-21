@@ -39,3 +39,59 @@ describe('FakeClock', () => {
     expect(clock.now()).toEqual(new Date('2026-11-19T08:00:00.000Z'));
   });
 });
+
+describe('FakeClock timers', () => {
+  test('fires a timer at each of its due times while running', async () => {
+    const clock = new FakeClock(new Date('2026-11-19T08:00:00.000Z'));
+    const firedAt: string[] = [];
+    clock.every(15_000, () => {
+      firedAt.push(clock.now().toISOString());
+      return Promise.resolve();
+    });
+
+    await clock.runFor(45_000);
+
+    expect(firedAt).toEqual([
+      '2026-11-19T08:00:15.000Z',
+      '2026-11-19T08:00:30.000Z',
+      '2026-11-19T08:00:45.000Z',
+    ]);
+  });
+
+  test('ends a run at the requested time between due times', async () => {
+    const clock = new FakeClock(new Date('2026-11-19T08:00:00.000Z'));
+    clock.every(15_000, () => Promise.resolve());
+
+    await clock.runFor(20_000);
+
+    expect(clock.now()).toEqual(new Date('2026-11-19T08:00:20.000Z'));
+  });
+
+  test('a stopped timer no longer fires and is no longer listed', async () => {
+    const clock = new FakeClock(new Date('2026-11-19T08:00:00.000Z'));
+    let runs = 0;
+    const stop = clock.every(15_000, () => {
+      runs++;
+      return Promise.resolve();
+    });
+
+    stop();
+    await clock.runFor(60_000);
+
+    expect(runs).toBe(0);
+    expect(clock.intervals()).toEqual([]);
+  });
+
+  test('moving the time with advance fires no timer', () => {
+    const clock = new FakeClock(new Date('2026-11-19T08:00:00.000Z'));
+    let runs = 0;
+    clock.every(15_000, () => {
+      runs++;
+      return Promise.resolve();
+    });
+
+    clock.advance(60_000);
+
+    expect(runs).toBe(0);
+  });
+});
