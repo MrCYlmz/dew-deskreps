@@ -1,16 +1,350 @@
 import { z } from 'zod';
 
-// GET /api/state
-// pendingReminder, nextDueAt and meeting are fixed stubs until the reminder
-// and meeting stories widen them.
-export const StateResponseSchema = z.object({
-  session: z.object({
-    startedAt: z.iso.datetime(),
-  }),
-  pendingReminder: z.null(),
-  nextDueAt: z.null(),
-  meeting: z.object({
-    inMeeting: z.literal(false),
+// The API contract, SPEC §7, with the limits of §3.3. `web/` bundles this file,
+// so it imports nothing but zod and declares its shapes itself instead of
+// reusing the stored schemas of `src/domain/types.ts`.
+
+const MAX_ENTRIES_PER_REQUEST = 20;
+const MAX_PAGE_LIMIT = 500;
+const DEFAULT_PAGE_LIMIT = 100;
+const MAX_PAGE_OFFSET = 50_000;
+const DEFAULT_PAGE_OFFSET = 0;
+
+const EARLIEST_TIMESTAMP = Date.parse('2000-01-01T00:00:00Z');
+
+// A32: U+0000–U+001F, U+007F and U+0080–U+009F are exactly the Cc category.
+const CONTROL_CHARACTER = /\p{Cc}/u;
+
+function plainText(min: number, max: number) {
+  return z
+    .string()
+    .min(min)
+    .max(max)
+    .refine((text) => !CONTROL_CHARACTER.test(text), {
+      error: 'must not contain control characters',
+    });
+}
+
+function boundedInteger(min: number, max: number) {
+  return z.int().min(min).max(max);
+}
+
+// A33: UTC ending in Z, not before 2000-01-01.
+const TimestampSchema = z.iso
+  .datetime()
+  .refine((timestamp) => Date.parse(timestamp) >= EARLIEST_TIMESTAMP, {
+    error: 'must not be before 2000-01-01T00:00:00Z',
+  });
+
+// Query values arrive as strings: digits only, so '', ' 5' or '1e2' fail
+// instead of being coerced.
+function queryInteger(min: number, max: number, fallback: number) {
+  return z
+    .string()
+    .regex(/^\d{1,6}$/, { error: 'must be a whole number' })
+    .transform(Number)
+    .pipe(boundedInteger(min, max))
+    .default(fallback);
+}
+
+// Errors
+
+export const ErrorCodeSchema = z.enum([
+  'invalid_request',
+  'unknown_exercise',
+  'invalid_import',
+  'forbidden_host',
+  'forbidden_origin',
+  'not_found',
+  'reminder_not_open',
+  'no_suggestion',
+  'exercise_archived',
+  'exercise_name_taken',
+  'exercise_has_entries',
+  'not_paused',
+  'limit_reached',
+  'payload_too_large',
+  'unsupported_media_type',
+  'storage_error',
+  'internal_error',
+  'too_many_streams',
+]);
+export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
+
+export const ErrorBodySchema = z.strictObject({
+  error: z.strictObject({
+    code: ErrorCodeSchema,
+    message: z.string().min(1),
   }),
 });
+export type ErrorBody = z.infer<typeof ErrorBodySchema>;
+
+// Shared shapes, sent as stored (§3.1)
+
+export const UnitSchema = z.enum(['reps', 'seconds']);
+export type Unit = z.infer<typeof UnitSchema>;
+
+export const CategorySchema = z.enum([
+  'push',
+  'pull',
+  'legs',
+  'core',
+  'mobility',
+]);
+export type Category = z.infer<typeof CategorySchema>;
+
+// As stored plus the computed `hasEntries` (FR-14, A28).
+export const ExerciseSchema = z.strictObject({
+  id: z.uuid(),
+  name: plainText(1, 60),
+  unit: UnitSchema,
+  category: CategorySchema,
+  defaultTarget: boundedInteger(1, 1000),
+  maxTarget: boundedInteger(1, 1000).optional(),
+  dailyGoal: boundedInteger(1, 10_000).optional(),
+  favorite: z.boolean(),
+  disabled: z.boolean(),
+  active: z.boolean(),
+  createdAt: TimestampSchema,
+  hasEntries: z.boolean(),
+});
+export type Exercise = z.infer<typeof ExerciseSchema>;
+
+export const LogEntrySchema = z.strictObject({
+  id: z.uuid(),
+  exerciseId: z.uuid(),
+  amount: boundedInteger(1, 10_000),
+  sets: boundedInteger(1, 100).optional(),
+  at: TimestampSchema,
+  reminderId: z.uuid().optional(),
+  note: plainText(0, 500).optional(),
+});
+export type LogEntry = z.infer<typeof LogEntrySchema>;
+
+export const ReminderStatusSchema = z.enum([
+  'pending',
+  'snoozed',
+  'deferred',
+  'done',
+  'skipped',
+  'missed',
+]);
+export type ReminderStatus = z.infer<typeof ReminderStatusSchema>;
+
+export const SuggestionSchema = z.strictObject({
+  // May name an exercise deleted since (FR-15).
+  exerciseId: z.uuid(),
+  amount: boundedInteger(1, 10_000),
+  reason: plainText(1, 200),
+});
+export type Suggestion = z.infer<typeof SuggestionSchema>;
+
+export const ReminderSchema = z.strictObject({
+  id: z.uuid(),
+  scheduledFor: TimestampSchema,
+  fireTime: TimestampSchema,
+  firedAt: TimestampSchema.optional(),
+  status: ReminderStatusSchema,
+  deferredBecause: z.literal('meeting').optional(),
+  snoozedUntil: TimestampSchema.optional(),
+  snoozeCount: boundedInteger(0, 10_000),
+  nagCount: boundedInteger(0, 10),
+  missedAt: TimestampSchema.optional(),
+  skipReason: plainText(1, 100).optional(),
+  resolvedAt: TimestampSchema.optional(),
+  suggestion: SuggestionSchema.optional(),
+});
+export type Reminder = z.infer<typeof ReminderSchema>;
+
+// The whole config, nothing filled in (§3.2).
+const SoundFileSchema = plainText(1, 4096).regex(/^\/.*\.(oga|ogg|wav)$/, {
+  error: 'must be an absolute path ending in .oga, .ogg or .wav',
+});
+
+export const ConfigSchema = z.strictObject({
+  intervalMinutes: boundedInteger(5, 480),
+  snoozeMinutes: boundedInteger(1, 120),
+  nagRepeatMinutes: boundedInteger(1, 60),
+  maxNags: boundedInteger(0, 10),
+  streakMinReminders: boundedInteger(1, 24),
+  skipReasons: z.array(plainText(1, 40)).max(10),
+  sound: z.strictObject({
+    enabled: z.boolean(),
+    file: SoundFileSchema.optional(),
+    nagFile: SoundFileSchema.optional(),
+    volume: z.number().min(0).max(1),
+  }),
+  meetings: z.strictObject({
+    resumeDelayMinutes: boundedInteger(0, 30),
+    mic: z.strictObject({
+      enabled: z.boolean(),
+      pollSeconds: boundedInteger(5, 300),
+      releaseMinutes: boundedInteger(0, 30),
+      stuckWarningMinutes: boundedInteger(30, 1440),
+      processNames: z.array(plainText(1, 64)).min(1).max(20),
+    }),
+  }),
+  port: boundedInteger(1024, 65535),
+});
+export type Config = z.infer<typeof ConfigSchema>;
+
+// State warnings by code (§5).
+export const WarningCodeSchema = z.enum([
+  'notify_send_missing',
+  'notify_send_too_old',
+  'sound_player_missing',
+  'pactl_missing',
+  'sound_file_unusable',
+  'storage_write_failed',
+  'data_limit_reached',
+  'no_tab_connected',
+  'mic_stuck',
+  'mic_check_failed',
+]);
+export type WarningCode = z.infer<typeof WarningCodeSchema>;
+
+export const WarningSchema = z.strictObject({
+  code: WarningCodeSchema,
+  message: z.string().min(1),
+});
+export type Warning = z.infer<typeof WarningSchema>;
+
+// Path ids (A34): malformed is 400, well-formed but unknown is 404.
+
+export const ReminderIdParamsSchema = z.strictObject({
+  id: z.uuid(),
+});
+export type ReminderIdParams = z.infer<typeof ReminderIdParamsSchema>;
+
+// GET /api/state
+
+export const StateResponseSchema = z.strictObject({
+  session: z.strictObject({
+    startedAt: TimestampSchema,
+  }),
+  openReminder: ReminderSchema.nullable(),
+  // Null while a reminder is open, the daemon is paused or
+  // data_limit_reached stands (A49).
+  nextDueAt: TimestampSchema.nullable(),
+  pause: z
+    .strictObject({
+      until: TimestampSchema,
+    })
+    .nullable(),
+  meeting: z.strictObject({
+    inMeeting: z.boolean(),
+    since: TimestampSchema.nullable(),
+    source: z.literal('mic').nullable(),
+  }),
+  suggestion: SuggestionSchema.nullable(),
+  warnings: z.array(WarningSchema),
+});
 export type StateResponse = z.infer<typeof StateResponseSchema>;
+
+// GET /api/config
+
+export const ConfigResponseSchema = ConfigSchema;
+export type ConfigResponse = z.infer<typeof ConfigResponseSchema>;
+
+// GET /api/exercises
+
+export const ExercisesResponseSchema = z.strictObject({
+  exercises: z.array(ExerciseSchema),
+});
+export type ExercisesResponse = z.infer<typeof ExercisesResponseSchema>;
+
+// GET /api/entries
+// `from` and `to` are local dates, both inclusive, by the entry's `at` (§3.4).
+
+export const EntriesQuerySchema = z.strictObject({
+  from: z.iso.date().optional(),
+  to: z.iso.date().optional(),
+  exerciseId: z.uuid().optional(),
+  limit: queryInteger(1, MAX_PAGE_LIMIT, DEFAULT_PAGE_LIMIT),
+  offset: queryInteger(0, MAX_PAGE_OFFSET, DEFAULT_PAGE_OFFSET),
+});
+export type EntriesQuery = z.infer<typeof EntriesQuerySchema>;
+
+export const EntriesResponseSchema = z.strictObject({
+  entries: z.array(LogEntrySchema),
+  total: z.int().min(0),
+});
+export type EntriesResponse = z.infer<typeof EntriesResponseSchema>;
+
+// POST /api/entries
+// `at` defaults to now; one in the future, or before the fire time of the
+// reminder it resolves (A22), is refused by the service with invalid_request.
+
+export const NewEntrySchema = z.strictObject({
+  exerciseId: z.uuid(),
+  amount: boundedInteger(1, 10_000),
+  sets: boundedInteger(1, 100).optional(),
+  at: TimestampSchema.optional(),
+  note: plainText(0, 500).optional(),
+});
+export type NewEntry = z.infer<typeof NewEntrySchema>;
+
+export const PostEntriesRequestSchema = z.strictObject({
+  entries: z.array(NewEntrySchema).min(1).max(MAX_ENTRIES_PER_REQUEST),
+  reminderId: z.uuid().optional(),
+});
+export type PostEntriesRequest = z.infer<typeof PostEntriesRequestSchema>;
+
+// 201. `reminder` is the reminder the entries resolved, or null.
+export const PostEntriesResponseSchema = z.strictObject({
+  entries: z.array(LogEntrySchema),
+  reminder: ReminderSchema.nullable(),
+});
+export type PostEntriesResponse = z.infer<typeof PostEntriesResponseSchema>;
+
+// GET /api/reminders
+// `from` and `to` are local dates, both inclusive, by the reminder's
+// `scheduledFor` day (§3.4).
+
+export const RemindersQuerySchema = z.strictObject({
+  status: ReminderStatusSchema.optional(),
+  from: z.iso.date().optional(),
+  to: z.iso.date().optional(),
+  limit: queryInteger(1, MAX_PAGE_LIMIT, DEFAULT_PAGE_LIMIT),
+  offset: queryInteger(0, MAX_PAGE_OFFSET, DEFAULT_PAGE_OFFSET),
+});
+export type RemindersQuery = z.infer<typeof RemindersQuerySchema>;
+
+export const RemindersResponseSchema = z.strictObject({
+  reminders: z.array(ReminderSchema),
+  total: z.int().min(0),
+});
+export type RemindersResponse = z.infer<typeof RemindersResponseSchema>;
+
+// POST /api/reminders/:id/done
+
+export const DoneRequestSchema = z.strictObject({});
+export type DoneRequest = z.infer<typeof DoneRequestSchema>;
+
+export const DoneResponseSchema = z.strictObject({
+  reminder: ReminderSchema,
+  entries: z.array(LogEntrySchema),
+});
+export type DoneResponse = z.infer<typeof DoneResponseSchema>;
+
+// POST /api/reminders/:id/snooze
+
+export const SnoozeRequestSchema = z.strictObject({});
+export type SnoozeRequest = z.infer<typeof SnoozeRequestSchema>;
+
+export const SnoozeResponseSchema = z.strictObject({
+  reminder: ReminderSchema,
+});
+export type SnoozeResponse = z.infer<typeof SnoozeResponseSchema>;
+
+// POST /api/reminders/:id/skip
+
+export const SkipRequestSchema = z.strictObject({
+  reason: plainText(1, 100).optional(),
+});
+export type SkipRequest = z.infer<typeof SkipRequestSchema>;
+
+export const SkipResponseSchema = z.strictObject({
+  reminder: ReminderSchema,
+});
+export type SkipResponse = z.infer<typeof SkipResponseSchema>;
