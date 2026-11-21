@@ -88,9 +88,10 @@ export async function openTestApp(
   const clock = new FakeClock(options.start ?? sessionStart);
   const repository = await openJsonStore({ dataDir, clock });
   let config = options.config ?? testConfig;
+  const logger = new RecordingLogger();
   // Created when the daemon starts, which the no-tab grace period counts
   // from (FR-9).
-  const events = createEventHub({ clock });
+  const events = createEventHub({ clock, logger });
   const reminders = createReminderService({
     repository,
     clock,
@@ -98,7 +99,6 @@ export async function openTestApp(
     startedAt: clock.now(),
     events,
   });
-  const logger = new RecordingLogger();
   const app = createApp({
     port: () => appPort,
     repository,

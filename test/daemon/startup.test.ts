@@ -10,6 +10,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises';
+import { request } from 'node:http';
 import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 
@@ -924,4 +925,93 @@ describe('crash (AC 17)', () => {
       expect(await exists(where.lockFile)).toBe(false);
     },
   );
+});
+
+describe('a clean stop with tabs connected (GH-22 AC 12)', () => {
+  interface Tab {
+    firstChunk: string;
+    // Settles once the daemon has ended the stream.
+    ended: Promise<void>;
+  }
+
+  // A browser tab holding GET /api/events open, with its first frame read.
+  function connectTab(port: number): Promise<Tab> {
+    return new Promise((resolve, reject) => {
+      const outgoing = request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: '/api/events',
+          headers: {
+            host: `127.0.0.1:${String(port)}`,
+            accept: 'text/event-stream',
+          },
+          agent: false,
+        },
+        (incoming) => {
+          const ended = new Promise<void>((settle) => {
+            incoming.once('close', settle);
+          });
+          incoming.setEncoding('utf8');
+          incoming.once('data', (chunk: string) => {
+            resolve({ firstChunk: chunk, ended });
+          });
+        },
+      );
+      outgoing.on('error', reject);
+      outgoing.end();
+    });
+  }
+
+  test('the stop exits 0 and ends every open event stream', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+    const tabs = [
+      await connectTab(started.port),
+      await connectTab(started.port),
+    ];
+    for (const tab of tabs) expect(tab.firstChunk).toContain('event: state');
+
+    started.process.emit('SIGTERM');
+
+    expect(await started.run.exited).toBe(0);
+    await Promise.all(tabs.map(({ ended }) => ended));
+  });
+
+  test('after a stop with tabs connected no timer is left on the clock', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+    await connectTab(started.port);
+    await connectTab(started.port);
+
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    expect(started.clock.intervals()).toEqual([]);
+  });
+
+  test('after a stop within the no-tab grace period no timer is left on the clock', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    expect(started.clock.intervals()).toEqual([]);
+  });
+
+  test('a stop with tabs connected writes nothing to the console', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(
+      (method) => vi.spyOn(console, method).mockImplementation(() => undefined),
+    );
+    const where = await folders();
+    const started = await startLoaded(where);
+    await connectTab(started.port);
+    await connectTab(started.port);
+
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+  });
 });

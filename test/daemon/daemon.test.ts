@@ -63,7 +63,7 @@ async function wire(data: DataFile = dataFile()): Promise<Wiring> {
   await writeDataFile(dataDir, data);
   const clock = new FakeClock(sessionStart);
   const repository = await openJsonStore({ dataDir, clock });
-  const events = createEventHub({ clock });
+  const events = createEventHub({ clock, logger: new RecordingLogger() });
   const reminders = createReminderService({
     repository,
     clock,
