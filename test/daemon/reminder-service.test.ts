@@ -1,9 +1,24 @@
 import { afterEach, describe, expect, test } from 'vitest';
 
 import { ReminderSchema } from '../../src/api/contract.js';
-import { MAX_REMINDERS, type Reminder } from '../../src/domain/types.js';
+import { createEventHub } from '../../src/api/sse.js';
+import { SCHEDULER_TICK_MS } from '../../src/config.js';
+import {
+  createReminderService,
+  type ReminderService,
+} from '../../src/daemon/reminder-service.js';
+import { startScheduler } from '../../src/daemon/scheduler.js';
+import type { Repository } from '../../src/domain/ports.js';
+import {
+  DataFileSchema,
+  MAX_REMINDERS,
+  type DataFile,
+  type Reminder,
+} from '../../src/domain/types.js';
+import { openJsonStore } from '../../src/storage/json-store.js';
 import {
   instant,
+  MINUTE,
   minutesAfter,
   openTestApp,
   sessionStart,
@@ -11,7 +26,17 @@ import {
   type TestApp,
   type TestAppOptions,
 } from '../helpers/app.js';
-import { dataFile, entry, exercise, reminder } from '../helpers/data-file.js';
+import {
+  dataFile,
+  entry,
+  exercise,
+  makeTempDir,
+  readDataFile,
+  reminder,
+  removeTempDir,
+  writeDataFile,
+} from '../helpers/data-file.js';
+import { FakeClock } from '../helpers/fake-clock.js';
 import {
   changedKinds,
   connectTab,
@@ -19,6 +44,7 @@ import {
   type EventStream,
   type SentEvent,
 } from '../helpers/sse.js';
+import { RecordingLogger } from '../helpers/recording-logger.js';
 
 // ACs 3–7, 9 and 21 (scheduler writes): the reminder service, driven tick by
 // tick with a fake clock and a temporary data folder.
@@ -39,10 +65,15 @@ const firstDue = minutesAfter(sessionStart, 60);
 
 let harness: TestApp | undefined;
 
+const stopSchedulers: (() => void)[] = [];
+const folders: string[] = [];
+
 afterEach(async () => {
+  for (const stop of stopSchedulers.splice(0)) stop();
   await harness?.makeWritable();
   await harness?.close();
   harness = undefined;
+  for (const folder of folders.splice(0)) await removeTempDir(folder);
 });
 
 async function open(options: TestAppOptions = {}): Promise<TestApp> {
@@ -728,4 +759,607 @@ describe('events after changes (GH-22 AC 7, SPEC §7, A53)', () => {
       ).not.toContain('storage_write_failed');
     },
   );
+});
+
+// GH-21 ACs 6–8 and 10 (FR-4, A5, decision Q3). The scheduler runs on the
+// fake clock from the session start, so its ticks fall every 15 s from then.
+
+function runScheduler(app: TestApp): void {
+  stopSchedulers.push(
+    startScheduler({
+      clock: app.clock,
+      reminders: app.reminders,
+      logger: app.logger,
+    }),
+  );
+}
+
+async function scheduledApp(options: TestAppOptions = {}): Promise<TestApp> {
+  const app = await open(options);
+  runScheduler(app);
+  return app;
+}
+
+function pause(app: TestApp, body: unknown): Promise<Response> {
+  return app.send('/api/pause', { method: 'POST', body });
+}
+
+async function pauseFor(app: TestApp, minutes: number): Promise<void> {
+  expect((await pause(app, { minutes })).status).toBe(200);
+}
+
+async function resume(app: TestApp): Promise<void> {
+  expect(
+    (await app.send('/api/resume', { method: 'POST', body: {} })).status,
+  ).toBe(204);
+}
+
+async function snooze(app: TestApp, id: string): Promise<void> {
+  const response = await app.send(`/api/reminders/${id}/snooze`, {
+    method: 'POST',
+    body: {},
+  });
+  expect(response.status).toBe(200);
+}
+
+async function nextDue(app: TestApp): Promise<number | undefined> {
+  return instant((await app.state()).nextDueAt ?? undefined);
+}
+
+describe('a pause ends on its own at until (AC 6)', () => {
+  test('on the first tick at until', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(10 * MINUTE);
+    await pauseFor(app, 30);
+
+    await app.clock.runFor(30 * MINUTE - SCHEDULER_TICK_MS);
+    expect((await app.state()).pause).not.toBeNull();
+
+    await app.clock.runFor(SCHEDULER_TICK_MS);
+    const state = await app.state();
+    expect(state.pause).toBeNull();
+    expect(instant(state.nextDueAt ?? undefined)).toBe(
+      minutesAfter(sessionStart, 100).getTime(),
+    );
+  });
+
+  test('an until between two ticks ends on the next tick, which is the resume time', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(10 * MINUTE);
+    const until = new Date(minutesAfter(sessionStart, 40).getTime() + 5_000);
+    expect((await pause(app, { until: until.toISOString() })).status).toBe(200);
+
+    await app.clock.runFor(30 * MINUTE);
+    expect((await app.state()).pause).not.toBeNull();
+
+    await app.clock.runFor(SCHEDULER_TICK_MS);
+    const resumedAt = minutesAfter(sessionStart, 40).getTime() + 15_000;
+    expect((await app.state()).pause).toBeNull();
+    expect(await nextDue(app)).toBe(resumedAt + 60 * MINUTE);
+  });
+});
+
+describe('while paused (AC 7, FR-4)', () => {
+  test('a reminder that comes due is not created', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(50 * MINUTE);
+    await pauseFor(app, 60);
+
+    await app.clock.runFor(60 * MINUTE - SCHEDULER_TICK_MS);
+
+    expect((await app.stored()).reminders).toEqual([]);
+    const state = await app.state();
+    expect(state.openReminder).toBeNull();
+    expect(state.nextDueAt).toBeNull();
+  });
+
+  test('a snoozed reminder whose snoozedUntil passes is not re-fired', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    await snooze(app, fired.id);
+    await pauseFor(app, 30);
+
+    await app.clock.runFor(30 * MINUTE - SCHEDULER_TICK_MS);
+
+    const [stored] = (await app.stored()).reminders;
+    expect(stored?.status).toBe('snoozed');
+    expect(instant(stored?.snoozedUntil)).toBe(
+      minutesAfter(sessionStart, 70).getTime(),
+    );
+    expect(stored?.firedAt).toBe(fired.firedAt);
+  });
+
+  test('pausing with a pending reminder open keeps it pending and unchanged', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    const before = await app.storedText();
+
+    await pauseFor(app, 30);
+    await app.clock.runFor(10 * MINUTE);
+
+    expect(await openReminder(app)).toEqual(fired);
+    expect(await app.storedText()).toBe(before);
+  });
+
+  test.each([
+    ['done', {}],
+    ['skip', { reason: 'busy' }],
+    ['snooze', {}],
+  ])('%s on the open reminder works as usual', async (action, body) => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    await pauseFor(app, 30);
+    await app.clock.runFor(5 * MINUTE);
+
+    const response = await app.send(`/api/reminders/${fired.id}/${action}`, {
+      method: 'POST',
+      body,
+    });
+
+    expect(response.status).toBe(200);
+    const [stored] = (await app.stored()).reminders;
+    expect(stored?.status).toBe(
+      { done: 'done', skip: 'skipped', snooze: 'snoozed' }[action],
+    );
+  });
+
+  test('POST /api/entries works as usual and resolves the open reminder (FR-6)', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    await pauseFor(app, 30);
+    await app.clock.runFor(5 * MINUTE);
+
+    const response = await app.send('/api/entries', {
+      method: 'POST',
+      body: { entries: [{ exerciseId: pushUps.id, amount: 12 }] },
+    });
+
+    expect(response.status).toBe(201);
+    const stored = await app.stored();
+    expect(stored.entries.map(({ amount }) => amount)).toEqual([12]);
+    expect(stored.reminders.find(({ id }) => id === fired.id)?.status).toBe(
+      'done',
+    );
+  });
+
+  test('a reminder done during the pause leaves no next due time until the resume, which sets the interval start', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    await pauseFor(app, 60);
+    await app.clock.runFor(10 * MINUTE);
+    await app.send(`/api/reminders/${fired.id}/done`, {
+      method: 'POST',
+      body: {},
+    });
+    expect((await app.state()).nextDueAt).toBeNull();
+    await app.clock.runFor(20 * MINUTE);
+
+    await resume(app);
+
+    expect(await nextDue(app)).toBe(minutesAfter(sessionStart, 150).getTime());
+  });
+
+  test('an entry logged during the pause with none open, then the resume at until: next due resume + intervalMinutes', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(10 * MINUTE);
+    await pauseFor(app, 60);
+    await app.clock.runFor(20 * MINUTE);
+    const response = await app.send('/api/entries', {
+      method: 'POST',
+      body: { entries: [{ exerciseId: pushUps.id, amount: 12 }] },
+    });
+    expect(response.status).toBe(201);
+    expect((await app.state()).nextDueAt).toBeNull();
+
+    await app.clock.runFor(40 * MINUTE);
+
+    expect((await app.state()).pause).toBeNull();
+    expect(await nextDue(app)).toBe(minutesAfter(sessionStart, 130).getTime());
+  });
+});
+
+describe('at resume (AC 8, FR-4, A5)', () => {
+  test('with no reminder open, none is created at resume though its due time passed, and the next is due resume + intervalMinutes', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(30 * MINUTE);
+    await pauseFor(app, 60);
+
+    await app.clock.runFor(60 * MINUTE);
+    expect((await app.state()).pause).toBeNull();
+    expect((await app.stored()).reminders).toEqual([]);
+    expect(await nextDue(app)).toBe(minutesAfter(sessionStart, 150).getTime());
+
+    await app.clock.runFor(60 * MINUTE - SCHEDULER_TICK_MS);
+    expect((await app.stored()).reminders).toEqual([]);
+    await app.clock.runFor(SCHEDULER_TICK_MS);
+    const [created] = (await app.stored()).reminders;
+    expect(instant(created?.scheduledFor)).toBe(
+      minutesAfter(sessionStart, 150).getTime(),
+    );
+  });
+
+  test('a manual resume with no reminder open creates none, before or at the next tick', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(30 * MINUTE);
+    await pauseFor(app, 120);
+    await app.clock.runFor(45 * MINUTE);
+
+    await resume(app);
+    await app.clock.runFor(SCHEDULER_TICK_MS);
+
+    expect((await app.stored()).reminders).toEqual([]);
+    expect(await nextDue(app)).toBe(minutesAfter(sessionStart, 135).getTime());
+  });
+
+  // A pending reminder left with nags, so the reset shows.
+  const nagged = reminder({
+    scheduledFor: minutesAfter(sessionStart, -10).toISOString(),
+    fireTime: minutesAfter(sessionStart, -10).toISOString(),
+    firedAt: minutesAfter(sessionStart, -5).toISOString(),
+    status: 'pending',
+    snoozeCount: 1,
+    nagCount: 2,
+    suggestion: { exerciseId: pushUps.id, amount: 15, reason: 'Push-ups' },
+  });
+
+  test.each([
+    ['a manual resume', true],
+    ['the resume at until', false],
+  ])(
+    'at %s an open pending reminder re-fires: firedAt the resume time, nagCount 0, the rest kept',
+    async (_name, manual) => {
+      const app = await scheduledApp({
+        data: dataFile({ exercises: [pushUps], reminders: [nagged] }),
+      });
+      await app.clock.runFor(5 * MINUTE);
+      await pauseFor(app, manual ? 60 : 20);
+      await app.clock.runFor(20 * MINUTE);
+      if (manual) await resume(app);
+
+      const resumedAt = minutesAfter(sessionStart, 25).getTime();
+      const [stored] = (await app.stored()).reminders;
+      expect(stored).toBeDefined();
+      expect(stored?.status).toBe('pending');
+      expect(instant(stored?.firedAt)).toBe(resumedAt);
+      expect(stored?.nagCount).toBe(0);
+      expect(stored?.scheduledFor).toBe(nagged.scheduledFor);
+      expect(stored?.fireTime).toBe(nagged.fireTime);
+      expect(stored?.suggestion).toEqual(nagged.suggestion);
+      expect(stored?.snoozeCount).toBe(1);
+      expect(instant((await openReminder(app)).firedAt)).toBe(resumedAt);
+    },
+  );
+
+  test('a snoozed reminder whose snoozedUntil passed during the pause re-fires at the resume at until', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    await snooze(app, fired.id);
+    await pauseFor(app, 30);
+
+    await app.clock.runFor(30 * MINUTE);
+
+    const [stored] = (await app.stored()).reminders;
+    expect(stored?.status).toBe('pending');
+    expect(instant(stored?.firedAt)).toBe(
+      minutesAfter(sessionStart, 90).getTime(),
+    );
+    expect(stored?.nagCount).toBe(0);
+    expect(stored).toBeDefined();
+    expect(stored?.snoozedUntil).toBeUndefined();
+    expect(stored?.snoozeCount).toBe(1);
+    expect(stored?.scheduledFor).toBe(fired.scheduledFor);
+    expect(stored?.fireTime).toBe(fired.fireTime);
+    expect(stored?.suggestion).toEqual(fired.suggestion);
+  });
+
+  test('a snoozed reminder whose snoozedUntil passed re-fires at a manual resume, before the next tick', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    await snooze(app, fired.id);
+    await pauseFor(app, 60);
+    await app.clock.runFor(30 * MINUTE);
+
+    await resume(app);
+
+    const refired = await openReminder(app);
+    expect(refired.status).toBe('pending');
+    expect(instant(refired.firedAt)).toBe(
+      minutesAfter(sessionStart, 90).getTime(),
+    );
+  });
+
+  test('a snoozed reminder that re-fired at resume fires only once', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    await snooze(app, fired.id);
+    await pauseFor(app, 30);
+
+    await app.clock.runFor(60 * MINUTE);
+
+    const reminders = (await app.stored()).reminders;
+    expect(reminders).toHaveLength(1);
+    expect(instant(reminders[0]?.firedAt)).toBe(
+      minutesAfter(sessionStart, 90).getTime(),
+    );
+  });
+
+  test('a snoozed reminder whose snoozedUntil is still ahead at resume stays snoozed and re-fires then', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const fired = await openReminder(app);
+    await snooze(app, fired.id);
+    await pauseFor(app, 5);
+
+    await app.clock.runFor(5 * MINUTE);
+    expect((await app.state()).pause).toBeNull();
+    const waiting = await openReminder(app);
+    expect(waiting.status).toBe('snoozed');
+    expect(instant(waiting.snoozedUntil)).toBe(
+      minutesAfter(sessionStart, 70).getTime(),
+    );
+
+    await app.clock.runFor(5 * MINUTE);
+    const refired = await openReminder(app);
+    expect(refired.status).toBe('pending');
+    expect(instant(refired.firedAt)).toBe(
+      minutesAfter(sessionStart, 70).getTime(),
+    );
+  });
+});
+
+describe('the paused check and the resumed hook (AC 10, decision Q1)', () => {
+  test('isPaused follows pause, manual resume and the resume at until', async () => {
+    const app = await scheduledApp();
+    expect(app.reminders.isPaused()).toBe(false);
+
+    await pauseFor(app, 30);
+    expect(app.reminders.isPaused()).toBe(true);
+    await resume(app);
+    expect(app.reminders.isPaused()).toBe(false);
+
+    await pauseFor(app, 30);
+    await app.clock.runFor(30 * MINUTE - SCHEDULER_TICK_MS);
+    expect(app.reminders.isPaused()).toBe(true);
+    await app.clock.runFor(SCHEDULER_TICK_MS);
+    expect(app.reminders.isPaused()).toBe(false);
+  });
+
+  // What the hook sees when it runs: the resume's changes are already made.
+  interface HookCall {
+    paused: boolean;
+    openReminder: Reminder | undefined;
+    nextDueAt: Date | undefined;
+  }
+
+  function recordResumes(service: ReminderService): HookCall[] {
+    const calls: HookCall[] = [];
+    service.onResumed(() => {
+      const { openReminder: open, nextDueAt } = service.state();
+      calls.push({
+        paused: service.isPaused(),
+        openReminder: open,
+        nextDueAt,
+      });
+    });
+    return calls;
+  }
+
+  test('runs once at a manual resume, after the resume changes', async () => {
+    const app = await scheduledApp();
+    await app.clock.runFor(60 * MINUTE);
+    const calls = recordResumes(app.reminders);
+    await pauseFor(app, 60);
+    await app.clock.runFor(10 * MINUTE);
+
+    await resume(app);
+    await app.clock.runFor(5 * MINUTE);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.paused).toBe(false);
+    expect(calls[0]?.openReminder?.status).toBe('pending');
+    expect(instant(calls[0]?.openReminder?.firedAt)).toBe(
+      minutesAfter(sessionStart, 70).getTime(),
+    );
+  });
+
+  test('runs once at the resume at until, after the resume changes', async () => {
+    const app = await scheduledApp();
+    const calls = recordResumes(app.reminders);
+    await app.clock.runFor(10 * MINUTE);
+    await pauseFor(app, 30);
+
+    await app.clock.runFor(60 * MINUTE);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.paused).toBe(false);
+    expect(calls[0]?.nextDueAt?.getTime()).toBe(
+      minutesAfter(sessionStart, 100).getTime(),
+    );
+  });
+
+  test('does not run at a pause, a replaced pause or a refused resume', async () => {
+    const app = await scheduledApp();
+    const calls = recordResumes(app.reminders);
+
+    expect(
+      (await app.send('/api/resume', { method: 'POST', body: {} })).status,
+    ).toBe(409);
+    await pauseFor(app, 30);
+    await pauseFor(app, 60);
+    await app.clock.runFor(45 * MINUTE);
+
+    expect(calls).toEqual([]);
+  });
+
+  test('runs once per resume across several pauses', async () => {
+    const app = await scheduledApp();
+    const calls = recordResumes(app.reminders);
+
+    await pauseFor(app, 30);
+    await resume(app);
+    await pauseFor(app, 10);
+    await app.clock.runFor(20 * MINUTE);
+
+    expect(calls).toHaveLength(2);
+  });
+});
+
+// GH-21 AC 14 (FR-27, decision Q2): one function marks every open reminder
+// missed at a given time, in one write.
+describe('marking the open reminders missed (AC 14, FR-27)', () => {
+  const startup = minutesAfter(sessionStart, 3);
+
+  const pending = reminder({
+    scheduledFor: '2026-11-18T15:00:00.000Z',
+    fireTime: '2026-11-18T15:00:00.000Z',
+    firedAt: '2026-11-18T15:05:00.000Z',
+    status: 'pending',
+    nagCount: 1,
+    suggestion: { exerciseId: pushUps.id, amount: 15, reason: 'Push-ups' },
+  });
+  const snoozed = reminder({
+    scheduledFor: '2026-11-18T16:00:00.000Z',
+    fireTime: '2026-11-18T16:00:00.000Z',
+    firedAt: '2026-11-18T16:00:00.000Z',
+    status: 'snoozed',
+    snoozedUntil: '2026-11-18T16:10:00.000Z',
+    snoozeCount: 1,
+  });
+  const deferred = reminder({
+    scheduledFor: '2026-11-18T17:00:00.000Z',
+    fireTime: '2026-11-18T17:00:00.000Z',
+    status: 'deferred',
+    deferredBecause: 'meeting',
+  });
+  const done = reminder({
+    scheduledFor: '2026-11-18T10:00:00.000Z',
+    fireTime: '2026-11-18T10:00:00.000Z',
+    firedAt: '2026-11-18T10:00:00.000Z',
+    status: 'done',
+    resolvedAt: '2026-11-18T10:02:00.000Z',
+  });
+  const skipped = reminder({
+    scheduledFor: '2026-11-18T11:00:00.000Z',
+    fireTime: '2026-11-18T11:00:00.000Z',
+    firedAt: '2026-11-18T11:00:00.000Z',
+    status: 'skipped',
+    resolvedAt: '2026-11-18T11:01:00.000Z',
+  });
+  const missed = reminder({
+    scheduledFor: '2026-11-18T12:00:00.000Z',
+    fireTime: '2026-11-18T12:00:00.000Z',
+    firedAt: '2026-11-18T12:00:00.000Z',
+    status: 'missed',
+    missedAt: '2026-11-18T12:20:00.000Z',
+  });
+
+  const contents = dataFile({
+    exercises: [pushUps],
+    reminders: [done, pending, skipped, snoozed, missed, deferred],
+  });
+
+  // A service on a temporary data folder whose repository counts the writes.
+  async function countingService(): Promise<{
+    service: ReminderService;
+    writes: () => number;
+    stored: () => Promise<DataFile>;
+  }> {
+    const dataDir = await makeTempDir();
+    folders.push(dataDir);
+    await writeDataFile(dataDir, contents);
+    const clock = new FakeClock(startup);
+    const store = await openJsonStore({ dataDir, clock });
+    let writes = 0;
+    const repository: Repository = {
+      data: () => store.data(),
+      update: (change) => {
+        writes += 1;
+        return store.update(change);
+      },
+      settled: () => store.settled(),
+    };
+    const service = createReminderService({
+      repository,
+      clock,
+      config: () => testConfig,
+      startedAt: startup,
+      events: createEventHub({ clock, logger: new RecordingLogger() }),
+    });
+    return {
+      service,
+      writes: () => writes,
+      stored: async () => DataFileSchema.parse(await readDataFile(dataDir)),
+    };
+  }
+
+  function storedById(data: DataFile, id: string): Reminder | undefined {
+    return data.reminders.find((stored) => stored.id === id);
+  }
+
+  test('pending, snoozed and deferred reminders become missed with missedAt the given time', async () => {
+    const { service, stored } = await countingService();
+
+    await service.markOpenRemindersMissed(startup);
+
+    const data = await stored();
+    for (const open of [pending, snoozed, deferred]) {
+      const marked = storedById(data, open.id);
+      expect(marked?.status, open.status).toBe('missed');
+      expect(instant(marked?.missedAt), open.status).toBe(startup.getTime());
+    }
+  });
+
+  test('a marked reminder keeps its other fields; a snoozed one loses snoozedUntil (SPEC §3.1)', async () => {
+    const { service, stored } = await countingService();
+
+    await service.markOpenRemindersMissed(startup);
+
+    // missedAt is checked as an instant above; toEqual reads an undefined
+    // field as an absent one.
+    const data = await stored();
+    expect({ ...storedById(data, pending.id), missedAt: undefined }).toEqual({
+      ...pending,
+      status: 'missed',
+    });
+    expect({ ...storedById(data, snoozed.id), missedAt: undefined }).toEqual({
+      ...snoozed,
+      status: 'missed',
+      snoozedUntil: undefined,
+    });
+  });
+
+  test('done, skipped and missed reminders are not touched', async () => {
+    const { service, stored } = await countingService();
+
+    await service.markOpenRemindersMissed(startup);
+
+    const data = await stored();
+    expect(storedById(data, done.id)).toEqual(done);
+    expect(storedById(data, skipped.id)).toEqual(skipped);
+    expect(storedById(data, missed.id)).toEqual(missed);
+  });
+
+  test('marks them all in one write', async () => {
+    const { service, writes } = await countingService();
+
+    await service.markOpenRemindersMissed(startup);
+
+    expect(writes()).toBe(1);
+  });
+
+  test('leaves no open reminder in the state', async () => {
+    const { service } = await countingService();
+
+    await service.markOpenRemindersMissed(startup);
+
+    expect(service.state().openReminder).toBeUndefined();
+  });
 });

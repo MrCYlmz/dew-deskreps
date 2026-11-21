@@ -41,6 +41,15 @@ export class FakeClock implements Clock {
     this.#now = new Date(this.#now.getTime() + ms);
   }
 
+  // Moves the wall-clock time by `ms`, forward for a suspend or back for a
+  // clock set back, while each timer keeps its pace: like Node's timers, which
+  // run on the monotonic clock, the next run comes one interval after the
+  // last, not at once.
+  jump(ms: number): void {
+    this.#now = new Date(this.#now.getTime() + ms);
+    for (const timer of this.#timers) timer.nextAt += ms;
+  }
+
   // Moves the time forward, firing every timer at each of its due times in
   // order and waiting for each run before the next.
   async runFor(ms: number): Promise<void> {

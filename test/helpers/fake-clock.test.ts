@@ -94,4 +94,41 @@ describe('FakeClock timers', () => {
 
     expect(runs).toBe(0);
   });
+
+  test('a jump forward fires no timer, and the next run comes one interval after the last', async () => {
+    const clock = new FakeClock(new Date('2026-11-19T08:00:00.000Z'));
+    const firedAt: string[] = [];
+    clock.every(15_000, () => {
+      firedAt.push(clock.now().toISOString());
+      return Promise.resolve();
+    });
+    await clock.runFor(15_000);
+
+    clock.jump(60 * 60 * 1000);
+    expect(firedAt).toEqual(['2026-11-19T08:00:15.000Z']);
+    await clock.runFor(15_000);
+
+    expect(firedAt).toEqual([
+      '2026-11-19T08:00:15.000Z',
+      '2026-11-19T09:00:30.000Z',
+    ]);
+  });
+
+  test('a jump back moves the time back, and the next run comes one interval after the last', async () => {
+    const clock = new FakeClock(new Date('2026-11-19T08:00:00.000Z'));
+    const firedAt: string[] = [];
+    clock.every(15_000, () => {
+      firedAt.push(clock.now().toISOString());
+      return Promise.resolve();
+    });
+    await clock.runFor(15_000);
+
+    clock.jump(-60 * 60 * 1000);
+    await clock.runFor(15_000);
+
+    expect(firedAt).toEqual([
+      '2026-11-19T08:00:15.000Z',
+      '2026-11-19T07:00:30.000Z',
+    ]);
+  });
 });
