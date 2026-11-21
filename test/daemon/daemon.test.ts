@@ -8,8 +8,8 @@ import {
   ExercisesResponseSchema,
   StateResponseSchema,
 } from '../../src/api/contract.js';
+import { createEventHub, type EventHub } from '../../src/api/sse.js';
 import { startDaemon, type RunningDaemon } from '../../src/daemon/daemon.js';
-import { createEventHub, type EventHub } from '../../src/daemon/event-hub.js';
 import {
   createReminderService,
   type ReminderService,

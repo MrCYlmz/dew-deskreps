@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'vitest';
 
 import { startScheduler } from '../../src/daemon/scheduler.js';
+import type { LiveUpdates } from '../../src/domain/ports.js';
 import { MINUTE, openTestApp, type TestApp } from '../helpers/app.js';
 import { dataFile, exercise } from '../helpers/data-file.js';
 import {
@@ -11,8 +12,8 @@ import {
   type EventStream,
 } from '../helpers/sse.js';
 
-// GH-22 ACs 9 and 10: the no-tab warning (FR-9, A31) and what the hub offers
-// #4. The grace period is the 60 s of SPEC §3.3.
+// GH-22 ACs 9 and 10: the no-tab warning (FR-9, A31) and what the hub in
+// src/api/sse.ts offers #4. The grace period is the 60 s of SPEC §3.3.
 
 const GRACE_MS = 60_000;
 
@@ -106,11 +107,17 @@ describe('AC 9: no tab connected (FR-9, A31)', () => {
   });
 });
 
-describe('AC 10: what the hub offers #4', () => {
+// #4 reaches these through the port the daemon is given, never the hub
+// itself (src/daemon/ does not import src/api/).
+function liveUpdates(app: TestApp): LiveUpdates {
+  return app.events;
+}
+
+describe('AC 10: what the hub offers #4 through the LiveUpdates port', () => {
   test('hasClients is false before any client connects', async () => {
     const app = await open();
 
-    expect(app.events.hasClients()).toBe(false);
+    expect(liveUpdates(app).hasClients()).toBe(false);
   });
 
   test('hasClients is true while a client holds the stream open', async () => {
@@ -118,7 +125,7 @@ describe('AC 10: what the hub offers #4', () => {
 
     await tab(app);
 
-    expect(app.events.hasClients()).toBe(true);
+    expect(liveUpdates(app).hasClients()).toBe(true);
   });
 
   test('hasClients is false again once the last client disconnected', async () => {
@@ -127,9 +134,9 @@ describe('AC 10: what the hub offers #4', () => {
     const second = await connectTab(app);
 
     await first.close();
-    expect(app.events.hasClients()).toBe(true);
+    expect(liveUpdates(app).hasClients()).toBe(true);
     await second.close();
-    expect(app.events.hasClients()).toBe(false);
+    expect(liveUpdates(app).hasClients()).toBe(false);
   });
 
   test('openLogForm sends openLogForm with the reminderId to every client', async () => {
@@ -138,7 +145,7 @@ describe('AC 10: what the hub offers #4', () => {
     const second = await tab(app);
     const reminderId = '0d9b7c6a-4e3f-4a2b-8c1d-9e8f7a6b5c4d';
 
-    app.events.openLogForm(reminderId);
+    liveUpdates(app).openLogForm(reminderId);
 
     for (const stream of [first, second]) {
       expect(await stream.next()).toEqual({
@@ -153,7 +160,7 @@ describe('AC 10: what the hub offers #4', () => {
     const app = await open();
     const before = await app.state();
 
-    app.events.openLogForm('0d9b7c6a-4e3f-4a2b-8c1d-9e8f7a6b5c4d');
+    liveUpdates(app).openLogForm('0d9b7c6a-4e3f-4a2b-8c1d-9e8f7a6b5c4d');
 
     expect(await app.state()).toEqual(before);
   });
@@ -161,7 +168,7 @@ describe('AC 10: what the hub offers #4', () => {
   test('warnNoTab sets no_tab_connected within the grace period', async () => {
     const app = await open();
 
-    app.events.warnNoTab();
+    liveUpdates(app).warnNoTab();
 
     expect(await warningCodes(app)).toEqual(['no_tab_connected']);
   });
@@ -172,7 +179,7 @@ describe('AC 10: what the hub offers #4', () => {
     const stream = await connectTab(app);
     await stream.close();
 
-    app.events.warnNoTab();
+    liveUpdates(app).warnNoTab();
     expect(await warningCodes(app)).toEqual(['no_tab_connected']);
     await tab(app);
 

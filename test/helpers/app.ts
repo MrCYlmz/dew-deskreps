@@ -11,8 +11,8 @@ import {
   type ErrorCode,
   type StateResponse,
 } from '../../src/api/contract.js';
+import { createEventHub, type EventHub } from '../../src/api/sse.js';
 import { DEFAULT_CONFIG, type Config } from '../../src/config.js';
-import { createEventHub, type EventHub } from '../../src/daemon/event-hub.js';
 import {
   createReminderService,
   type ReminderService,
