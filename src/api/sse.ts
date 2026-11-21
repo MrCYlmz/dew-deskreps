@@ -6,13 +6,7 @@ import {
   NO_TAB_GRACE_MS,
   SSE_HEARTBEAT_MS,
 } from '../config.js';
-import type {
-  ChangeKind,
-  Clock,
-  LiveUpdates,
-  Logger,
-} from '../domain/ports.js';
-import { describeForLog } from '../storage/errors.js';
+import type { ChangeKind, Clock, LiveUpdates } from '../domain/ports.js';
 import type { EventData, EventName, StateResponse } from './contract.js';
 import { errorResponse } from './errors.js';
 
@@ -35,16 +29,16 @@ export interface EventHub extends LiveUpdates {
 
 export interface EventHubOptions {
   clock: Clock;
-  logger: Logger;
 }
 
 // Created when the daemon starts: the no-tab grace period counts from then.
-export function createEventHub({ clock, logger }: EventHubOptions): EventHub {
+export function createEventHub({ clock }: EventHubOptions): EventHub {
   // Each client with the function that ends its stream.
   const clients = new Map<SSEStreamingApi, () => void>();
   let readState: (() => StateResponse) | undefined;
   let tabConnected = false;
   let warnedNoTab = false;
+  let closed = false;
 
   // Runs once, so a tab closing later never brings the warning back (A31).
   const stopGracePeriod = clock.every(NO_TAB_GRACE_MS, () => {
@@ -59,13 +53,9 @@ export function createEventHub({ clock, logger }: EventHubOptions): EventHub {
     name: Name,
     data: EventData[Name],
   ): void {
-    client
-      .writeSSE({ event: name, data: JSON.stringify(data) })
-      .catch((error: unknown) => {
-        logger.error(
-          `sending the ${name} event failed: ${describeForLog(error)}`,
-        );
-      });
+    // Never rejects: StreamingApi.write swallows write errors, and the name
+    // holds no line break.
+    void client.writeSSE({ event: name, data: JSON.stringify(data) });
   }
 
   function broadcast<Name extends EventName>(
@@ -106,6 +96,8 @@ export function createEventHub({ clock, logger }: EventHubOptions): EventHub {
     },
 
     connect(c) {
+      // The daemon is stopping; 204 tells EventSource not to reconnect.
+      if (closed) return c.body(null, 204);
       // SR-6: refused before a stream exists, so it takes no slot.
       if (clients.size >= MAX_SSE_STREAMS) {
         return errorResponse(
@@ -113,6 +105,11 @@ export function createEventHub({ clock, logger }: EventHubOptions): EventHub {
           'too_many_streams',
           `At most ${String(MAX_SSE_STREAMS)} event streams can be open; close other DeskReps tabs`,
         );
+      }
+      // HEAD never changes state (SR-3): it gets the headers of a stream,
+      // but no stream, and is no tab.
+      if (c.req.method === 'HEAD') {
+        return c.body(null, 200, { 'Content-Type': 'text/event-stream' });
       }
       // The callback runs up to its first await before the response is
       // returned, so the slot is taken at once.
@@ -144,6 +141,7 @@ export function createEventHub({ clock, logger }: EventHubOptions): EventHub {
     },
 
     close() {
+      closed = true;
       stopGracePeriod();
       for (const end of [...clients.values()]) end();
     },

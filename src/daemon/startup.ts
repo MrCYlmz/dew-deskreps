@@ -161,7 +161,7 @@ async function run(
 
     if (missing) await saveConfig(paths.configDir, config);
     const repository = await openJsonStore({ dataDir: paths.dataDir, clock });
-    const events = createEventHub({ clock, logger });
+    const events = createEventHub({ clock });
     const reminders = createReminderService({
       repository,
       clock,
