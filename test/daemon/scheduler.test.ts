@@ -11,6 +11,7 @@ import {
   type TestApp,
 } from '../helpers/app.js';
 import { dataFile, exercise } from '../helpers/data-file.js';
+import { connectTab, stateEvents, type EventStream } from '../helpers/sse.js';
 
 // AC 3, SPEC §4.1 timing: due times are compared with the Clock on a 15 s
 // tick, never with a long timer.
@@ -37,10 +38,12 @@ describe('scheduler tick', () => {
 
   test('runs on the 15 s tick only, with no longer timer', async () => {
     const { clock, reminders, logger } = await open();
+    // Timers the event hub runs (GH-22) are not the scheduler's.
+    const before = clock.intervals();
 
     startScheduler({ clock, reminders, logger });
 
-    expect(clock.intervals()).toEqual([15_000]);
+    expect(clock.intervals().sort()).toEqual([...before, 15_000].sort());
   });
 
   test('the first reminder fires on the tick that reaches intervalMinutes after the session start', async () => {
@@ -77,12 +80,13 @@ describe('scheduler tick', () => {
 
   test('a stopped scheduler ticks no more', async () => {
     const { clock, reminders, logger, stored } = await open();
+    const before = clock.intervals();
     const stop = startScheduler({ clock, reminders, logger });
 
     stop();
+    expect(clock.intervals()).toEqual(before);
     await clock.runFor(120 * MINUTE);
 
-    expect(clock.intervals()).toEqual([]);
     expect((await stored()).reminders).toEqual([]);
   });
 });
@@ -127,5 +131,64 @@ describe('a failed tick in the log', () => {
     const errors = logger.messages('error');
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain(message);
+  });
+});
+
+// GH-22 AC 8: the state goes out again on the first tick of a new local day
+// (A43, SPEC §3.4).
+describe('state at local midnight', () => {
+  const streams: EventStream[] = [];
+
+  afterEach(async () => {
+    for (const stream of streams.splice(0)) await stream.close();
+  });
+
+  // Ticks fall on hh:mm:05, 20, 35 and 50, so the first tick of the new day
+  // is 00:00:05 local time.
+  const beforeMidnight = new Date(2026, 10, 19, 23, 59, 5);
+
+  async function openAtNight(): Promise<{
+    app: TestApp;
+    stream: EventStream;
+  }> {
+    const app = await open(beforeMidnight);
+    startScheduler({
+      clock: app.clock,
+      reminders: app.reminders,
+      logger: app.logger,
+    });
+    const stream = await connectTab(app);
+    streams.push(stream);
+    return { app, stream };
+  }
+
+  test('no state goes out on the ticks before midnight', async () => {
+    const { app, stream } = await openAtNight();
+
+    await app.clock.runFor(55_000);
+
+    expect(stateEvents(await stream.eventsSoFar())).toEqual([]);
+  });
+
+  test('the first tick after local midnight sends the state', async () => {
+    const { app, stream } = await openAtNight();
+    await app.clock.runFor(55_000);
+    await stream.eventsSoFar();
+
+    await app.clock.runFor(SCHEDULER_TICK_MS);
+
+    expect(stateEvents(await stream.eventsSoFar())).toEqual([
+      await app.state(),
+    ]);
+  });
+
+  test('later ticks of the new day send no further state', async () => {
+    const { app, stream } = await openAtNight();
+    await app.clock.runFor(55_000 + SCHEDULER_TICK_MS);
+    await stream.eventsSoFar();
+
+    await app.clock.runFor(10 * SCHEDULER_TICK_MS);
+
+    expect(stateEvents(await stream.eventsSoFar())).toEqual([]);
   });
 });

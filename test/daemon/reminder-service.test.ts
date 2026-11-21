@@ -11,7 +11,14 @@ import {
   type TestApp,
   type TestAppOptions,
 } from '../helpers/app.js';
-import { dataFile, exercise, reminder } from '../helpers/data-file.js';
+import { dataFile, entry, exercise, reminder } from '../helpers/data-file.js';
+import {
+  changedKinds,
+  connectTab,
+  stateEvents,
+  type EventStream,
+  type SentEvent,
+} from '../helpers/sse.js';
 
 // ACs 3–7, 9 and 21 (scheduler writes): the reminder service, driven tick by
 // tick with a fake clock and a temporary data folder.
@@ -449,6 +456,276 @@ describe('a scheduler write that fails (AC 21, SPEC §3.5)', () => {
         'storage_write_failed',
       ]);
       expect((await app.stored()).reminders[0]?.status).toBe('snoozed');
+    },
+  );
+});
+
+describe('events after changes (GH-22 AC 7, SPEC §7, A53)', () => {
+  const streams: EventStream[] = [];
+
+  afterEach(async () => {
+    for (const stream of streams.splice(0)) await stream.close();
+  });
+
+  async function tab(app: TestApp): Promise<EventStream> {
+    const stream = await connectTab(app);
+    streams.push(stream);
+    return stream;
+  }
+
+  async function post(app: TestApp, path: string, body: unknown) {
+    const response = await app.send(path, { method: 'POST', body });
+    expect(response.ok).toBe(true);
+  }
+
+  // The latest state sent is the GET /api/state body after the change.
+  async function expectStateSent(
+    app: TestApp,
+    events: readonly SentEvent[],
+  ): Promise<void> {
+    const sent = stateEvents(events);
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.at(-1)).toEqual(await app.state());
+  }
+
+  test('a reminder firing sends state and changed: reminders', async () => {
+    const app = await open();
+    const stream = await tab(app);
+
+    await tickAt(app, firstDue);
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    await expectStateSent(app, events);
+    expect(stateEvents(events).at(-1)?.openReminder?.status).toBe('pending');
+  });
+
+  test('a snooze sends state and changed: reminders', async () => {
+    const app = await open();
+    await tickAt(app, firstDue);
+    const fired = await openReminder(app);
+    const stream = await tab(app);
+    app.clock.set(minutesAfter(firstDue, 5));
+
+    await post(app, `/api/reminders/${fired.id}/snooze`, {});
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    await expectStateSent(app, events);
+    expect(stateEvents(events).at(-1)?.openReminder?.status).toBe('snoozed');
+  });
+
+  test('a snoozed reminder re-firing sends state and changed: reminders', async () => {
+    const app = await open();
+    await tickAt(app, firstDue);
+    const fired = await openReminder(app);
+    app.clock.set(minutesAfter(firstDue, 5));
+    await post(app, `/api/reminders/${fired.id}/snooze`, {});
+    const stream = await tab(app);
+
+    await tickAt(app, minutesAfter(firstDue, 15));
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    await expectStateSent(app, events);
+    expect(stateEvents(events).at(-1)?.openReminder?.status).toBe('pending');
+  });
+
+  test('a skip sends state and changed: reminders', async () => {
+    const app = await open();
+    await tickAt(app, firstDue);
+    const fired = await openReminder(app);
+    const stream = await tab(app);
+    app.clock.set(minutesAfter(firstDue, 5));
+
+    await post(app, `/api/reminders/${fired.id}/skip`, {});
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    await expectStateSent(app, events);
+    expect(stateEvents(events).at(-1)?.openReminder).toBeNull();
+  });
+
+  test('Done on an exercise without entries sends state and changed: reminders, entries and exercises', async () => {
+    const app = await open();
+    await tickAt(app, firstDue);
+    const fired = await openReminder(app);
+    const stream = await tab(app);
+    app.clock.set(minutesAfter(firstDue, 5));
+
+    await post(app, `/api/reminders/${fired.id}/done`, {});
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toEqual(
+      expect.arrayContaining(['reminders', 'entries', 'exercises']),
+    );
+    await expectStateSent(app, events);
+  });
+
+  test('Done on an exercise that has entries sends no changed: exercises', async () => {
+    const app = await open({
+      data: dataFile({
+        exercises: [pushUps, pullUps],
+        entries: [entry(pushUps.id, { at: '2026-11-18T09:00:00.000Z' })],
+      }),
+    });
+    await tickAt(app, firstDue);
+    const fired = await openReminder(app);
+    const stream = await tab(app);
+    app.clock.set(minutesAfter(firstDue, 5));
+
+    await post(app, `/api/reminders/${fired.id}/done`, {});
+
+    const kinds = changedKinds(await stream.eventsSoFar());
+    expect(kinds).toEqual(expect.arrayContaining(['reminders', 'entries']));
+    expect(kinds).not.toContain('exercises');
+  });
+
+  test('the first entry of an exercise sends changed: entries and exercises', async () => {
+    const app = await open();
+    const stream = await tab(app);
+    app.clock.set(minutesAfter(sessionStart, 30));
+
+    await post(app, '/api/entries', {
+      entries: [{ exerciseId: pullUps.id, amount: 5 }],
+    });
+
+    expect(changedKinds(await stream.eventsSoFar())).toEqual(
+      expect.arrayContaining(['entries', 'exercises']),
+    );
+  });
+
+  test('an entry of an exercise that has entries sends changed: entries but not exercises', async () => {
+    const app = await open({
+      data: dataFile({
+        exercises: [pushUps, pullUps],
+        entries: [entry(pullUps.id, { at: '2026-11-18T09:00:00.000Z' })],
+      }),
+    });
+    const stream = await tab(app);
+    app.clock.set(minutesAfter(sessionStart, 30));
+
+    await post(app, '/api/entries', {
+      entries: [{ exerciseId: pullUps.id, amount: 5 }],
+    });
+
+    const kinds = changedKinds(await stream.eventsSoFar());
+    expect(kinds).toContain('entries');
+    expect(kinds).not.toContain('exercises');
+  });
+
+  test('an entry resolving the open reminder sends state and changed: reminders and entries', async () => {
+    const app = await open();
+    await tickAt(app, firstDue);
+    const fired = await openReminder(app);
+    const stream = await tab(app);
+    app.clock.set(minutesAfter(firstDue, 5));
+
+    await post(app, '/api/entries', {
+      entries: [{ exerciseId: pullUps.id, amount: 5 }],
+      reminderId: fired.id,
+    });
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toEqual(
+      expect.arrayContaining(['reminders', 'entries']),
+    );
+    await expectStateSent(app, events);
+    expect(stateEvents(events).at(-1)?.openReminder).toBeNull();
+  });
+
+  test('an entry that moves the interval start sends state with the new next due time (FR-6)', async () => {
+    const app = await open();
+    const stream = await tab(app);
+    const loggedAt = minutesAfter(sessionStart, 30);
+    app.clock.set(loggedAt);
+
+    await post(app, '/api/entries', {
+      entries: [{ exerciseId: pullUps.id, amount: 5 }],
+    });
+
+    const events = await stream.eventsSoFar();
+    await expectStateSent(app, events);
+    expect(instant(stateEvents(events).at(-1)?.nextDueAt ?? undefined)).toBe(
+      minutesAfter(loggedAt, 60).getTime(),
+    );
+  });
+
+  test('reaching the reminder limit sends state with data_limit_reached', async () => {
+    const app = await open({
+      data: dataFile({
+        exercises: [pushUps],
+        reminders: Array.from({ length: MAX_REMINDERS }, (_, index) =>
+          reminder({
+            scheduledFor: new Date(
+              Date.parse('2020-01-01T00:00:00.000Z') + index * 60 * 60 * 1000,
+            ).toISOString(),
+            fireTime: '2020-01-01T00:00:00.000Z',
+            status: 'skipped',
+            resolvedAt: '2020-01-01T00:00:00.000Z',
+          }),
+        ),
+      }),
+    });
+    const stream = await tab(app);
+
+    await tickAt(app, firstDue);
+
+    const events = await stream.eventsSoFar();
+    await expectStateSent(app, events);
+    expect(
+      stateEvents(events)
+        .at(-1)
+        ?.warnings.map(({ code }) => code),
+    ).toContain('data_limit_reached');
+  });
+
+  test.skipIf(process.getuid?.() === 0)(
+    'a failed scheduler write sends state with storage_write_failed',
+    async () => {
+      const app = await open();
+      const stream = await tab(app);
+      await app.makeReadOnly();
+
+      await tickAt(app, firstDue);
+
+      const events = await stream.eventsSoFar();
+      await expectStateSent(app, events);
+      expect(
+        stateEvents(events)
+          .at(-1)
+          ?.warnings.map(({ code }) => code),
+      ).toContain('storage_write_failed');
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    'the next successful write sends state with storage_write_failed cleared',
+    async () => {
+      const app = await open();
+      await app.makeReadOnly();
+      await tickAt(app, firstDue);
+      await app.makeWritable();
+      const stream = await tab(app);
+      app.clock.set(minutesAfter(firstDue, 5));
+
+      await post(app, '/api/entries', {
+        entries: [
+          {
+            exerciseId: pushUps.id,
+            amount: 10,
+            at: '2026-11-19T08:30:00.000Z',
+          },
+        ],
+      });
+
+      const events = await stream.eventsSoFar();
+      await expectStateSent(app, events);
+      expect(
+        stateEvents(events)
+          .at(-1)
+          ?.warnings.map(({ code }) => code),
+      ).not.toContain('storage_write_failed');
     },
   );
 });

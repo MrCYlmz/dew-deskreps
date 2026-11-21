@@ -2,13 +2,14 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 
 import {
   ExercisesResponseSchema,
   StateResponseSchema,
 } from '../../src/api/contract.js';
 import { startDaemon, type RunningDaemon } from '../../src/daemon/daemon.js';
+import { createEventHub, type EventHub } from '../../src/daemon/event-hub.js';
 import {
   createReminderService,
   type ReminderService,
@@ -50,6 +51,7 @@ interface Wiring {
   clock: FakeClock;
   repository: Repository;
   reminders: ReminderService;
+  events: EventHub;
 }
 
 // What main.ts hands the daemon (AC 27), on a temporary data folder and a
@@ -60,23 +62,26 @@ async function wire(data: DataFile = dataFile()): Promise<Wiring> {
   await writeDataFile(dataDir, data);
   const clock = new FakeClock(sessionStart);
   const repository = await openJsonStore({ dataDir, clock });
+  const events = createEventHub({ clock });
   const reminders = createReminderService({
     repository,
     clock,
     config: () => testConfig,
     startedAt: clock.now(),
+    events,
   });
-  return { clock, repository, reminders };
+  return { clock, repository, reminders, events };
 }
 
 async function start(
   options: { wiring?: Wiring; staticRoot?: string } = {},
 ): Promise<RunningDaemon> {
-  const { repository, reminders } = options.wiring ?? (await wire());
+  const { repository, reminders, events } = options.wiring ?? (await wire());
   daemon = await startDaemon({
     port: 0,
     repository,
     reminders,
+    events,
     config: () => testConfig,
     logger: new RecordingLogger(),
     ...(options.staticRoot !== undefined && {
@@ -289,4 +294,55 @@ test('the daemon answers a chunked body over 64 KiB with 413 payload_too_large',
 
   expect(response.status).toBe(413);
   expect(errorCode(response)).toBe('payload_too_large');
+});
+
+// GH-22 ACs 2 and 6 over a real socket: a tab that goes away frees its
+// stream, however the server learns of it.
+test('the daemon streams GET /api/events and frees the stream when the client disconnects', async () => {
+  const wiring = await wire();
+  const running = await start({ wiring });
+
+  const { status, contentType, firstChunk, disconnect } = await new Promise<{
+    status: number;
+    contentType: string | undefined;
+    firstChunk: string;
+    disconnect: () => void;
+  }>((resolve, reject) => {
+    const outgoing = request(
+      {
+        host: '127.0.0.1',
+        port: running.port,
+        path: '/api/events',
+        headers: {
+          host: `127.0.0.1:${String(running.port)}`,
+          accept: 'text/event-stream',
+        },
+        agent: false,
+      },
+      (incoming) => {
+        incoming.setEncoding('utf8');
+        incoming.once('data', (chunk: string) => {
+          resolve({
+            status: incoming.statusCode ?? 0,
+            contentType: incoming.headers['content-type'],
+            firstChunk: chunk,
+            disconnect: () => outgoing.destroy(),
+          });
+        });
+      },
+    );
+    outgoing.on('error', reject);
+    outgoing.end();
+  });
+
+  expect(status).toBe(200);
+  expect(contentType).toBe('text/event-stream');
+  expect(firstChunk).toContain('event: state');
+  expect(wiring.events.hasClients()).toBe(true);
+
+  disconnect();
+
+  await vi.waitFor(() => {
+    expect(wiring.events.hasClients()).toBe(false);
+  });
 });

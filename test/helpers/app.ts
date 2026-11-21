@@ -12,6 +12,7 @@ import {
   type StateResponse,
 } from '../../src/api/contract.js';
 import { DEFAULT_CONFIG, type Config } from '../../src/config.js';
+import { createEventHub, type EventHub } from '../../src/daemon/event-hub.js';
 import {
   createReminderService,
   type ReminderService,
@@ -64,6 +65,7 @@ export interface TestApp {
   clock: FakeClock;
   reminders: ReminderService;
   logger: RecordingLogger;
+  events: EventHub;
   dataDir: string;
   setConfig: (config: Config) => void;
   // A write from the UI's own origin, the way the browser sends it.
@@ -86,17 +88,22 @@ export async function openTestApp(
   const clock = new FakeClock(options.start ?? sessionStart);
   const repository = await openJsonStore({ dataDir, clock });
   let config = options.config ?? testConfig;
+  // Created when the daemon starts, which the no-tab grace period counts
+  // from (FR-9).
+  const events = createEventHub({ clock });
   const reminders = createReminderService({
     repository,
     clock,
     config: () => config,
     startedAt: clock.now(),
+    events,
   });
   const logger = new RecordingLogger();
   const app = createApp({
     port: () => appPort,
     repository,
     reminders: options.reminders?.(reminders) ?? reminders,
+    events,
     config: () => config,
     logger,
     ...(options.staticRoot !== undefined && {
@@ -140,6 +147,7 @@ export async function openTestApp(
     clock,
     reminders,
     logger,
+    events,
     dataDir,
     setConfig(next) {
       config = next;
