@@ -31,7 +31,7 @@ export interface EventHubOptions {
   clock: Clock;
   // Runs once, when no tab has connected by the end of the grace period
   // (FR-9).
-  onNoTabAfterGrace?: () => void;
+  onNoTabAfterGrace: () => void;
 }
 
 // Created when the daemon starts: the no-tab grace period counts from then.
@@ -51,7 +51,7 @@ export function createEventHub({
     stopGracePeriod();
     if (!tabConnected) {
       warnedNoTab = true;
-      onNoTabAfterGrace?.();
+      onNoTabAfterGrace();
     }
     return Promise.resolve();
   });

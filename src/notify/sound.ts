@@ -30,7 +30,7 @@ export interface SoundPlayerOptions {
   config: () => Config;
   logger: Logger;
   // Called when warnings() changes.
-  onWarningsChanged?: () => void;
+  onWarningsChanged: () => void;
 }
 
 export function createSoundPlayer({
@@ -45,7 +45,7 @@ export function createSoundPlayer({
   function setFileUnusable(unusable: boolean): void {
     if (unusable === fileUnusable) return;
     fileUnusable = unusable;
-    onWarningsChanged?.();
+    onWarningsChanged();
   }
 
   // SR-12, A45: the configured file is checked at each play; the bundled

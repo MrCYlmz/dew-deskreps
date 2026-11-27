@@ -29,7 +29,7 @@ export interface AppDeps {
   config: () => Config;
   logger: Logger;
   // The warnings of the desktop adapters (SPEC §5), for the state body.
-  desktopWarnings?: () => readonly RaisedWarning[];
+  desktopWarnings: () => readonly RaisedWarning[];
 }
 
 export function createApp(deps: AppDeps): Hono {
@@ -41,7 +41,7 @@ export function createApp(deps: AppDeps): Hono {
   const { reminders, events } = deps;
   const state = () =>
     stateResponse(reminders.state(), [
-      ...(deps.desktopWarnings?.() ?? []),
+      ...deps.desktopWarnings(),
       ...events.warnings(),
     ]);
   events.readStateFrom(state);

@@ -18,7 +18,7 @@ export interface Services {
   repository: Repository;
   reminders: ReminderService;
   events: EventHub;
-  desktopWarnings?: () => readonly RaisedWarning[];
+  desktopWarnings: () => readonly RaisedWarning[];
 }
 
 export interface BindOptions {
@@ -92,9 +92,7 @@ export async function bindDaemon(options: BindOptions): Promise<BoundDaemon> {
         repository: services.repository,
         reminders: services.reminders,
         events: services.events,
-        ...(services.desktopWarnings !== undefined && {
-          desktopWarnings: services.desktopWarnings,
-        }),
+        desktopWarnings: services.desktopWarnings,
         config: options.config,
         logger: options.logger,
       });
@@ -121,6 +119,7 @@ export async function startDaemon(
     repository: options.repository,
     reminders: options.reminders,
     events: options.events,
+    desktopWarnings: options.desktopWarnings,
   });
   return daemon;
 }
