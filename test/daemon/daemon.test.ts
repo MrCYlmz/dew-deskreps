@@ -27,6 +27,7 @@ import {
   writeDataFile,
 } from '../helpers/data-file.js';
 import { FakeClock } from '../helpers/fake-clock.js';
+import { FakeNotifier, FakeSoundPlayer } from '../helpers/fake-desktop.js';
 import { securityHeaders } from '../helpers/http.js';
 import {
   acceptsConnection,
@@ -63,13 +64,19 @@ async function wire(data: DataFile = dataFile()): Promise<Wiring> {
   await writeDataFile(dataDir, data);
   const clock = new FakeClock(sessionStart);
   const repository = await openJsonStore({ dataDir, clock });
-  const events = createEventHub({ clock });
+  const events = createEventHub({
+    clock,
+    onNoTabAfterGrace: () => undefined,
+  });
   const reminders = createReminderService({
     repository,
     clock,
     config: () => testConfig,
     startedAt: clock.now(),
     events,
+    notifier: new FakeNotifier(),
+    sound: new FakeSoundPlayer(),
+    logger: new RecordingLogger(),
   });
   return { clock, repository, reminders, events };
 }
@@ -80,6 +87,7 @@ async function start(
   const { repository, reminders, events } = options.wiring ?? (await wire());
   daemon = await startDaemon({
     port: 0,
+    desktopWarnings: () => [],
     repository,
     reminders,
     events,

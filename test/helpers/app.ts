@@ -17,6 +17,7 @@ import {
   createReminderService,
   type ReminderService,
 } from '../../src/daemon/reminder-service.js';
+import type { Repository } from '../../src/domain/ports.js';
 import { DataFileSchema, type DataFile } from '../../src/domain/types.js';
 import { openJsonStore } from '../../src/storage/json-store.js';
 import {
@@ -26,6 +27,7 @@ import {
   writeDataFile,
 } from './data-file.js';
 import { FakeClock } from './fake-clock.js';
+import { FakeNotifier, FakeSoundPlayer } from './fake-desktop.js';
 import { appPort, daemonRequest, ownHost } from './http.js';
 import { RecordingLogger } from './recording-logger.js';
 
@@ -66,6 +68,10 @@ export interface TestApp {
   reminders: ReminderService;
   logger: RecordingLogger;
   events: EventHub;
+  notifier: FakeNotifier;
+  sound: FakeSoundPlayer;
+  // For changes no route makes yet, such as archiving an exercise.
+  repository: Repository;
   dataDir: string;
   setConfig: (config: Config) => void;
   // A write from the UI's own origin, the way the browser sends it.
@@ -91,16 +97,25 @@ export async function openTestApp(
   const logger = new RecordingLogger();
   // Created when the daemon starts, which the no-tab grace period counts
   // from (FR-9).
-  const events = createEventHub({ clock });
+  const events = createEventHub({
+    clock,
+    onNoTabAfterGrace: () => undefined,
+  });
+  const notifier = new FakeNotifier();
+  const sound = new FakeSoundPlayer();
   const reminders = createReminderService({
     repository,
     clock,
     config: () => config,
     startedAt: clock.now(),
     events,
+    notifier,
+    sound,
+    logger,
   });
   const app = createApp({
     port: () => appPort,
+    desktopWarnings: () => [],
     repository,
     reminders: options.reminders?.(reminders) ?? reminders,
     events,
@@ -148,6 +163,9 @@ export async function openTestApp(
     reminders,
     logger,
     events,
+    notifier,
+    sound,
+    repository,
     dataDir,
     setConfig(next) {
       config = next;

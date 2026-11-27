@@ -5,6 +5,7 @@ import { Hono } from 'hono';
 
 import { createApp } from '../api/app.js';
 import { securityBaseline } from '../api/security.js';
+import type { RaisedWarning } from '../api/responses.js';
 import type { EventHub } from '../api/sse.js';
 import type { Config } from '../config.js';
 import type { Logger, Repository } from '../domain/ports.js';
@@ -17,6 +18,7 @@ export interface Services {
   repository: Repository;
   reminders: ReminderService;
   events: EventHub;
+  desktopWarnings: () => readonly RaisedWarning[];
 }
 
 export interface BindOptions {
@@ -90,6 +92,7 @@ export async function bindDaemon(options: BindOptions): Promise<BoundDaemon> {
         repository: services.repository,
         reminders: services.reminders,
         events: services.events,
+        desktopWarnings: services.desktopWarnings,
         config: options.config,
         logger: options.logger,
       });
@@ -116,6 +119,7 @@ export async function startDaemon(
     repository: options.repository,
     reminders: options.reminders,
     events: options.events,
+    desktopWarnings: options.desktopWarnings,
   });
   return daemon;
 }

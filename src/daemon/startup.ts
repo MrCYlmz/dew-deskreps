@@ -1,9 +1,13 @@
 import type { EventEmitter } from 'node:events';
 
 import { createEventHub, type EventHub } from '../api/sse.js';
-import { STOP_WRITE_WAIT_MS } from '../config.js';
+import { CHILD_STOP_WAIT_MS, STOP_WRITE_WAIT_MS } from '../config.js';
 import { escapeControlCharacters } from '../domain/issues.js';
 import type { Clock, Logger, Repository } from '../domain/ports.js';
+import { createNotifier } from '../notify/notifier.js';
+import { groupPrograms, type RunProgram } from '../notify/programs.js';
+import { createSoundPlayer } from '../notify/sound.js';
+import { lookUpTools } from '../notify/tools.js';
 import { loadConfig, saveConfig } from '../storage/config-store.js';
 import { LoadRefusedError } from '../storage/errors.js';
 import {
@@ -46,6 +50,9 @@ export interface RunOptions {
   // Replaces the config's port for the bind only: tests bind port 0, which
   // the config refuses.
   listenPort?: number;
+  // Where notify-send and the sound players are looked up, and how they run
+  // (SPEC §5).
+  tools: { path: string | undefined; run: RunProgram };
 }
 
 export interface DaemonRun {
@@ -78,18 +85,33 @@ export function runDaemon(options: RunOptions): DaemonRun {
 }
 
 async function run(
-  { paths, clock, logger, process: daemonProcess, listenPort }: RunOptions,
+  {
+    paths,
+    clock,
+    logger,
+    process: daemonProcess,
+    listenPort,
+    tools: toolOptions,
+  }: RunOptions,
   reportBound: (port: number) => void,
 ): Promise<number> {
   const stopRequested = Promise.withResolvers<StopReason>();
+  // Set once the reminder service exists.
+  let beginStop: (() => void) | undefined;
+  // AC 16: in the same turn as the signal, so a notification action that
+  // arrives with it is ignored.
+  const requestStop = (reason: StopReason) => {
+    beginStop?.();
+    stopRequested.resolve(reason);
+  };
   const onSignal = () => {
-    stopRequested.resolve({ kind: 'signal' });
+    requestStop({ kind: 'signal' });
   };
   const onException = () => {
-    stopRequested.resolve({ kind: 'crash', event: 'uncaught exception' });
+    requestStop({ kind: 'crash', event: 'uncaught exception' });
   };
   const onRejection = () => {
-    stopRequested.resolve({ kind: 'crash', event: 'unhandled rejection' });
+    requestStop({ kind: 'crash', event: 'unhandled rejection' });
   };
   daemonProcess.on('SIGTERM', onSignal);
   daemonProcess.on('SIGINT', onSignal);
@@ -106,6 +128,19 @@ async function run(
     releaseLock(paths.lockFile, daemonProcess.pid).catch((error: unknown) => {
       logger.warn(`removing the lock file failed: ${messageOf(error)}`);
     });
+
+  // No child program outlives the daemon (SPEC §5 lifecycle).
+  const programs = groupPrograms(toolOptions.run);
+  // AC 16: SIGINT closes a notification; a child that ignores it is killed.
+  async function endPrograms(): Promise<void> {
+    if (await within(clock, CHILD_STOP_WAIT_MS, programs.interruptAll())) {
+      return;
+    }
+    logger.warn(
+      `a child program did not end within ${String(CHILD_STOP_WAIT_MS)} ms of SIGINT; killing it`,
+    );
+    await programs.killAll();
+  }
 
   // What a failed start must undo.
   const taken: { lock: boolean; daemon?: BoundDaemon } = { lock: false };
@@ -161,20 +196,56 @@ async function run(
 
     if (missing) await saveConfig(paths.configDir, config);
     const repository = await openJsonStore({ dataDir: paths.dataDir, clock });
+    const tools = await lookUpTools({
+      path: toolOptions.path,
+      run: programs.run,
+      logger,
+    });
+    const notifier = createNotifier({
+      notifySend: tools.notifySend,
+      run: programs.run,
+      logger,
+      port: daemon.port,
+    });
     const startedAt = clock.now();
-    const events = createEventHub({ clock });
+    const events = createEventHub({
+      clock,
+      onNoTabAfterGrace: () => {
+        notifier.showNoTabHint();
+      },
+    });
+    const sound = createSoundPlayer({
+      player: tools.soundPlayer,
+      run: programs.run,
+      config: () => config,
+      logger,
+      onWarningsChanged: () => {
+        events.stateChanged();
+      },
+    });
     const reminders = createReminderService({
       repository,
       clock,
       config: () => config,
       startedAt,
       events,
+      notifier,
+      sound,
+      logger,
     });
+    beginStop = () => {
+      reminders.beginStop();
+    };
     // FR-27: before a held request is answered and before the first tick.
     // Its state event reaches nobody (AC 16): the hub has no client and no
     // state reader until `daemon.serve`.
     await reminders.markOpenRemindersMissed(startedAt);
-    daemon.serve({ repository, reminders, events });
+    daemon.serve({
+      repository,
+      reminders,
+      events,
+      desktopWarnings: () => [...tools.warnings, ...sound.warnings()],
+    });
     const stopScheduler = startScheduler({ clock, reminders, logger });
     logger.info(`listening on http://127.0.0.1:${String(daemon.port)}`);
     return { daemon, events, repository, stopScheduler };
@@ -194,6 +265,7 @@ async function run(
       taken.daemon.closeConnections();
       await taken.daemon.stop().catch(() => undefined);
     }
+    await endPrograms();
     if (taken.lock) await release();
     removeListeners();
     return 1;
@@ -224,6 +296,8 @@ async function run(
     code = 1;
   }
   daemon.closeConnections();
+  // The open notification closes with its notify-send (SPEC §5).
+  await endPrograms();
   await closed;
   await release();
   removeListeners();

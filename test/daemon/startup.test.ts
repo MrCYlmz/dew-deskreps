@@ -12,14 +12,16 @@ import {
 } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer, type Server } from 'node:net';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
   ExercisesResponseSchema,
   StateResponseSchema,
+  type StateResponse,
 } from '../../src/api/contract.js';
+import { DEFAULT_CONFIG } from '../../src/config.js';
 import { runDaemon, type DaemonRun } from '../../src/daemon/startup.js';
 import { DataFileSchema, type DataFile } from '../../src/domain/types.js';
 import { instant, MINUTE, sessionStart } from '../helpers/app.js';
@@ -35,6 +37,12 @@ import {
 import { FakeClock } from '../helpers/fake-clock.js';
 import { FakeProcess } from '../helpers/fake-process.js';
 import {
+  answersVersion,
+  FakePrograms,
+  onlyOne,
+  splitAtDashes,
+} from '../helpers/fake-programs.js';
+import {
   clearForeignOwners,
   reportForeignOwner,
 } from '../helpers/foreign-owner.js';
@@ -45,6 +53,7 @@ import {
   rawRequest,
 } from '../helpers/raw-http.js';
 import { RecordingLogger } from '../helpers/recording-logger.js';
+import { settle } from '../helpers/sse.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const { withForeignOwners } = await import('../helpers/foreign-owner.js');
@@ -77,6 +86,8 @@ interface Folders {
   stateDir: string;
   lockFile: string;
   procDir: string;
+  // Holds notify-send, pw-play and paplay; the default PATH of a run.
+  toolsDir: string;
 }
 
 interface Started {
@@ -84,6 +95,7 @@ interface Started {
   clock: FakeClock;
   logger: RecordingLogger;
   process: FakeProcess;
+  programs: FakePrograms;
 }
 
 interface StartOptions {
@@ -92,6 +104,9 @@ interface StartOptions {
   staticRoot?: string;
   lockFile?: string;
   procDir?: string;
+  // The PATH the tools are looked up in; the folders' toolsDir by default.
+  toolPath?: string;
+  programs?: FakePrograms;
 }
 
 const roots: string[] = [];
@@ -132,6 +147,11 @@ async function folders(): Promise<Folders> {
   await mkdir(runtimeDir, { mode: 0o700 });
   const procDir = join(root, 'proc');
   await mkdir(procDir, { mode: 0o700 });
+  const toolsDir = join(root, 'bin');
+  await mkdir(toolsDir, { mode: 0o700 });
+  for (const tool of ['notify-send', 'pw-play', 'paplay']) {
+    await executable(join(toolsDir, tool));
+  }
   return {
     root,
     configDir: join(root, 'config', 'deskreps'),
@@ -139,13 +159,20 @@ async function folders(): Promise<Folders> {
     stateDir: join(root, 'state', 'deskreps'),
     lockFile: join(runtimeDir, 'deskreps.lock'),
     procDir,
+    toolsDir,
   };
+}
+
+// A file the lookup finds; never run, since the programs are fakes.
+async function executable(path: string): Promise<void> {
+  await writeFile(path, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 }
 
 function start(where: Folders, options: StartOptions = {}): Started {
   const clock = new FakeClock(sessionStart);
   const logger = new RecordingLogger();
   const daemonProcess = new FakeProcess(OWN_PID);
+  const programs = options.programs ?? new FakePrograms();
   const port = options.port ?? 0;
   const run = runDaemon({
     paths: {
@@ -161,9 +188,10 @@ function start(where: Folders, options: StartOptions = {}): Started {
     clock,
     logger,
     process: daemonProcess,
+    tools: { path: options.toolPath ?? where.toolsDir, run: programs.run },
     ...(port !== 'config' && { listenPort: port }),
   });
-  const started = { run, clock, logger, process: daemonProcess };
+  const started = { run, clock, logger, process: daemonProcess, programs };
   running.push(started);
   return started;
 }
@@ -1162,5 +1190,454 @@ describe('restart (GH-21 AC 15, FR-27)', () => {
     );
     const stored = await storedData(where);
     expect(stored.reminders).toHaveLength(4);
+  });
+});
+
+// GH-4 ACs 3, 5, 7, 16 and 17 (SPEC §5, SR-10, SR-13): the tools looked up at
+// startup, the warnings they add, and the notification and sound processes of
+// a running daemon. Every program is a fake; the first reminder is due 60 min
+// after the start, on a scheduler tick.
+
+const BUNDLED_REMINDER = resolve(
+  import.meta.dirname,
+  '../../assets/sounds/reminder.oga',
+);
+const NO_TAB_GRACE_MS = 60_000;
+
+describe('desktop notifications and sound (GH-4)', () => {
+  async function withExercise(where: Folders): Promise<void> {
+    await writeDataFile(where.dataDir, dataFile({ exercises: [exercise()] }));
+  }
+
+  // A PATH entry holding only the named tools.
+  async function toolsOnly(
+    where: Folders,
+    ...tools: string[]
+  ): Promise<string> {
+    const dir = join(where.root, 'only-bin');
+    await mkdir(dir, { mode: 0o700 });
+    for (const tool of tools) await executable(join(dir, tool));
+    return dir;
+  }
+
+  async function stateOf(port: number): Promise<StateResponse> {
+    const response = await fetch(url(port, '/api/state'));
+    expect(response.status).toBe(200);
+    return StateResponseSchema.parse(await response.json());
+  }
+
+  async function warningCodes(port: number): Promise<string[]> {
+    return (await stateOf(port)).warnings.map(({ code }) => code);
+  }
+
+  async function untilFirstFire(started: Started): Promise<void> {
+    await started.clock.runFor(60 * MINUTE);
+    await settle();
+  }
+
+  async function untilSounds(started: Started, count: number): Promise<void> {
+    const { programs } = started;
+    await programs.until(() => programs.sounds().length >= count);
+  }
+
+  test('runs notify-send and the sound player by the absolute paths found in PATH, looked up once (AC 3, SR-10)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const started = await startLoaded(where);
+
+    await untilFirstFire(started);
+    await untilSounds(started, 1);
+
+    const { programs } = started;
+    const versionChecks = programs
+      .named('notify-send')
+      .filter(({ args }) => args.includes('--version'));
+    expect(onlyOne(versionChecks).file).toBe(
+      join(where.toolsDir, 'notify-send'),
+    );
+    expect(onlyOne(programs.notifications()).file).toBe(
+      join(where.toolsDir, 'notify-send'),
+    );
+    expect(onlyOne(programs.sounds()).file).toBe(
+      join(where.toolsDir, 'pw-play'),
+    );
+  });
+
+  test('with every tool present the state holds no tool warning', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+
+    expect(await warningCodes(started.port)).toEqual([]);
+  });
+
+  test('a missing notify-send adds notify_send_missing; the reminder still fires with sound and no notification is attempted (AC 5)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const toolPath = await toolsOnly(where, 'pw-play');
+    const started = await startLoaded(where, { toolPath });
+    expect(await warningCodes(started.port)).toEqual(['notify_send_missing']);
+    expect(
+      started.logger
+        .messages('warn')
+        .some((line) => line.includes('notify-send')),
+    ).toBe(true);
+
+    await untilFirstFire(started);
+    await untilSounds(started, 1);
+
+    expect((await stateOf(started.port)).openReminder?.status).toBe('pending');
+    expect(started.programs.named('notify-send')).toEqual([]);
+    expect(onlyOne(started.programs.sounds()).file).toBe(
+      join(toolPath, 'pw-play'),
+    );
+  });
+
+  test('a notify-send older than 0.8 adds notify_send_too_old and is never used to notify (AC 5)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const started = await startLoaded(where, {
+      programs: new FakePrograms(answersVersion('0.7.3')),
+    });
+    expect(await warningCodes(started.port)).toEqual(['notify_send_too_old']);
+
+    await untilFirstFire(started);
+    await untilSounds(started, 1);
+
+    expect((await stateOf(started.port)).openReminder?.status).toBe('pending');
+    expect(
+      started.programs.named('notify-send').map(({ args }) => args),
+    ).toEqual([['--version']]);
+    expect(started.programs.sounds()).toHaveLength(1);
+  });
+
+  test('missing both sound players adds sound_player_missing; the reminder fires with its notification and no sound (AC 5)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const toolPath = await toolsOnly(where, 'notify-send');
+    const started = await startLoaded(where, { toolPath });
+    expect(await warningCodes(started.port)).toEqual(['sound_player_missing']);
+
+    await untilFirstFire(started);
+
+    expect(started.programs.notifications()).toHaveLength(1);
+    expect(started.programs.sounds()).toEqual([]);
+  });
+
+  test('an unusable sound.file adds sound_file_unusable and plays the bundled sound; the warning clears when the file plays (AC 7)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const file = join(where.root, 'mine.oga');
+    await writeConfig(where, {
+      ...DEFAULT_CONFIG,
+      sound: { ...DEFAULT_CONFIG.sound, file },
+    });
+    const started = await startLoaded(where);
+
+    await untilFirstFire(started);
+    await untilSounds(started, 1);
+
+    expect(await warningCodes(started.port)).toContain('sound_file_unusable');
+    expect(onlyOne(started.programs.sounds()).args.at(-1)).toBe(
+      BUNDLED_REMINDER,
+    );
+
+    await writeFile(file, 'OggS', { mode: 0o600 });
+    onlyOne(started.programs.notifications()).choose('snooze');
+    await settle();
+    await started.clock.runFor(10 * MINUTE);
+    await untilSounds(started, 2);
+
+    expect(started.programs.sounds().map(({ args }) => args.at(-1))).toEqual([
+      BUNDLED_REMINDER,
+      file,
+    ]);
+    expect(await warningCodes(started.port)).not.toContain(
+      'sound_file_unusable',
+    );
+  });
+
+  test('a stop closes the open notification with SIGINT and ends every program before the daemon exits (AC 16)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const started = await startLoaded(where);
+    await untilFirstFire(started);
+    await untilSounds(started, 1);
+    expect(started.programs.notifications()).toHaveLength(1);
+
+    started.process.emit('SIGTERM');
+    const code = await started.run.exited;
+
+    expect(code).toBe(0);
+    expect(onlyOne(started.programs.notifications()).signals[0]).toBe('SIGINT');
+    expect(
+      started.programs.started
+        .filter(({ ended }) => !ended)
+        .map(({ name, args }) => ({ name, args })),
+    ).toEqual([]);
+  });
+
+  test('with no tab connected 60 s after start, the no-tab hint is shown once, with the bound port (AC 17)', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+
+    await started.clock.runFor(NO_TAB_GRACE_MS - 15_000);
+    await settle();
+    expect(started.programs.hints()).toEqual([]);
+
+    await started.clock.runFor(15_000);
+    await settle();
+    const hint = onlyOne(started.programs.hints());
+    expect(splitAtDashes(hint.args).positional).toEqual([
+      'No DeskReps tab open',
+      `Open http://127.0.0.1:${String(started.port)} in a pinned tab to log from notifications.`,
+    ]);
+
+    await started.clock.runFor(10 * MINUTE);
+    await settle();
+    expect(started.programs.hints()).toHaveLength(1);
+  });
+
+  test('a tab connected within 60 s of the start means no no-tab hint (AC 17)', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+    const response = await fetch(url(started.port, '/api/events'), {
+      headers: { accept: 'text/event-stream' },
+    });
+    expect(response.status).toBe(200);
+    const tab = response.body?.getReader();
+    await tab?.read();
+
+    await started.clock.runFor(NO_TAB_GRACE_MS + 15_000);
+    await settle();
+
+    expect(started.programs.hints()).toEqual([]);
+    await tab?.cancel();
+  });
+});
+
+// GH-4 review fix round 1: B1 (no log line for a notification never shown or
+// ended by the stop), B2 (a hung child is killed with SIGKILL after a bounded
+// wait), B3 (no action once the stop has begun), B5 (AC 8 and AC 9 add no
+// state warning). The bounded wait is timed by the injected clock.
+
+describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
+  // GH-22: no_tab_connected comes 60 s after the start, before the first fire.
+  const NO_TAB = 'no_tab_connected';
+
+  async function firedDaemon(
+    options: StartOptions & { soundFile?: string } = {},
+  ): Promise<Started & { port: number; where: Folders; reminderId: string }> {
+    const where = await folders();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [exercise()] }));
+    if (options.soundFile !== undefined) {
+      await writeFile(options.soundFile, 'OggS', { mode: 0o600 });
+      await writeConfig(where, {
+        ...DEFAULT_CONFIG,
+        sound: { ...DEFAULT_CONFIG.sound, file: options.soundFile },
+      });
+    }
+    const started = await startLoaded(where, options);
+    await started.clock.runFor(60 * MINUTE);
+    await settle();
+    const { openReminder } = await stateOf(started.port);
+    if (openReminder === null) throw new Error('no reminder fired');
+    return { ...started, where, reminderId: openReminder.id };
+  }
+
+  async function stateOf(port: number): Promise<StateResponse> {
+    const response = await fetch(url(port, '/api/state'));
+    expect(response.status).toBe(200);
+    return StateResponseSchema.parse(await response.json());
+  }
+
+  async function warningsBesidesNoTab(port: number): Promise<string[]> {
+    return (await stateOf(port)).warnings
+      .map(({ code }) => code)
+      .filter((code) => code !== NO_TAB);
+  }
+
+  async function storedData(where: Folders): Promise<DataFile> {
+    return DataFileSchema.parse(
+      JSON.parse(await readFile(join(where.dataDir, 'data.json'), 'utf8')),
+    );
+  }
+
+  function infoLinesNaming(started: Started, reminderId: string): string[] {
+    return started.logger
+      .messages('info')
+      .filter((line) => line.includes(reminderId));
+  }
+
+  function soundFailureLines(started: Started): string[] {
+    return [
+      ...started.logger.messages('warn'),
+      ...started.logger.messages('error'),
+    ].filter((line) => line.includes('pw-play') || line.includes('sound'));
+  }
+
+  // After SIGTERM: moves the fake clock on in 1 s steps, up to `limitMs`,
+  // while the stop waits on it; resolves to the exit code.
+  async function stopWithin(
+    started: Started,
+    limitMs: number,
+  ): Promise<number> {
+    let exitedWith: number | undefined;
+    void started.run.exited.then((code) => {
+      exitedWith = code;
+    });
+    for (let ms = 0; ms < limitMs && exitedWith === undefined; ms += 1_000) {
+      await settle();
+      await started.clock.runFor(1_000);
+      await settle();
+    }
+    return started.run.exited;
+  }
+
+  describe('B1: the dismissal line only for a notification that was on screen (AC 13)', () => {
+    test('a dismissed notification is logged at info with the reminder id', async () => {
+      const started = await firedDaemon();
+
+      onlyOne(started.programs.notifications()).dismiss();
+      await settle();
+
+      expect(infoLinesNaming(started, started.reminderId)).toHaveLength(1);
+    });
+
+    test('with notify-send missing nothing is logged about a notification', async () => {
+      const where = await folders();
+      const toolPath = join(where.root, 'sound-only');
+      await mkdir(toolPath, { mode: 0o700 });
+      await executable(join(toolPath, 'pw-play'));
+      await writeDataFile(where.dataDir, dataFile({ exercises: [exercise()] }));
+      const started = await startLoaded(where, { toolPath });
+
+      await started.clock.runFor(60 * MINUTE);
+      await settle();
+
+      const { openReminder } = await stateOf(started.port);
+      expect(openReminder?.status).toBe('pending');
+      expect(infoLinesNaming(started, openReminder?.id ?? '')).toEqual([]);
+    });
+
+    test('a notify-send that fails at fire is no dismissal', async () => {
+      const programs = new FakePrograms((file, args) =>
+        args.includes('--wait')
+          ? { kind: 'exited', code: 1, stdout: '' }
+          : answersVersion('0.8.3')(file, args),
+      );
+      const started = await firedDaemon({ programs });
+
+      expect(infoLinesNaming(started, started.reminderId)).toEqual([]);
+    });
+
+    test('a notification and a sound ended by the stop log no dismissal and no sound failure', async () => {
+      const started = await firedDaemon();
+      await started.programs.until(() => started.programs.sounds().length >= 1);
+
+      started.process.emit('SIGTERM');
+      await started.run.exited;
+
+      expect(infoLinesNaming(started, started.reminderId)).toEqual([]);
+      expect(soundFailureLines(started)).toEqual([]);
+    });
+  });
+
+  describe('B2: a hung child at the stop (AC 16)', () => {
+    test('a notify-send that ignores SIGINT is killed with SIGKILL and the stop completes', async () => {
+      const started = await firedDaemon();
+      const notification = onlyOne(started.programs.notifications());
+      notification.hangs = true;
+
+      started.process.emit('SIGTERM');
+      const code = await stopWithin(started, 10_000);
+
+      expect(code).toBe(0);
+      expect(notification.signals[0]).toBe('SIGINT');
+      expect(notification.signals).toContain('SIGKILL');
+      expect(started.programs.started.filter(({ ended }) => !ended)).toEqual(
+        [],
+      );
+    });
+
+    test('a hung sound player is killed with SIGKILL and the stop completes', async () => {
+      const started = await firedDaemon();
+      await started.programs.until(() => started.programs.sounds().length >= 1);
+      const player = onlyOne(started.programs.sounds());
+      player.hangs = true;
+
+      started.process.emit('SIGTERM');
+      const code = await stopWithin(started, 10_000);
+
+      expect(code).toBe(0);
+      expect(player.signals).toContain('SIGKILL');
+    });
+
+    test('a child that ends on SIGINT gets no SIGKILL', async () => {
+      const started = await firedDaemon();
+      const notification = onlyOne(started.programs.notifications());
+
+      started.process.emit('SIGTERM');
+      const code = await stopWithin(started, 10_000);
+
+      expect(code).toBe(0);
+      expect(notification.signals).toEqual(['SIGINT']);
+    });
+  });
+
+  describe('B3: an action once the stop has begun (AC 16)', () => {
+    test.each(['done', 'snooze', 'skip', 'default'])(
+      '%s changes nothing',
+      async (action) => {
+        const started = await firedDaemon();
+        const notification = onlyOne(started.programs.notifications());
+        notification.hangs = true;
+        const hintsBefore = started.programs.hints().length;
+        const before = await storedData(started.where);
+
+        // In the same turn as the signal: before the stop has closed anything.
+        started.process.emit('SIGTERM');
+        notification.choose(action);
+        await stopWithin(started, 10_000);
+
+        expect(await storedData(started.where)).toEqual(before);
+        expect(started.programs.hints()).toHaveLength(hintsBefore);
+      },
+    );
+  });
+
+  describe('B5: failures that add no state warning (AC 8, AC 9)', () => {
+    test('a notify-send failing at fire: the reminder stays pending, the sound plays, no warning (AC 9)', async () => {
+      const programs = new FakePrograms((file, args) =>
+        args.includes('--wait')
+          ? { kind: 'exited', code: 1, stdout: '' }
+          : answersVersion('0.8.3')(file, args),
+      );
+      const started = await firedDaemon({ programs });
+      await programs.until(() => programs.sounds().length >= 1);
+      await settle();
+
+      expect((await stateOf(started.port)).openReminder?.status).toBe(
+        'pending',
+      );
+      expect(programs.sounds()).toHaveLength(1);
+      expect(await warningsBesidesNoTab(started.port)).toEqual([]);
+    });
+
+    test('a sound player failing on an existing file: no warning and no retry (AC 8)', async () => {
+      const programs = new FakePrograms((file, args) =>
+        file.endsWith('/pw-play')
+          ? { kind: 'exited', code: 1, stdout: '' }
+          : answersVersion('0.8.3')(file, args),
+      );
+      const root = await makeTempDir();
+      roots.push(root);
+      const soundFile = join(root, 'mine.oga');
+      const started = await firedDaemon({ programs, soundFile });
+      await programs.until(() => programs.sounds().length >= 1);
+      await settle();
+
+      expect(onlyOne(programs.sounds()).args.at(-1)).toBe(soundFile);
+      expect(await warningsBesidesNoTab(started.port)).toEqual([]);
+    });
   });
 });

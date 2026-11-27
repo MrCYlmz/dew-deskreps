@@ -7,7 +7,17 @@ import {
   type HistoryPage,
   type HistoryWindow,
 } from '../domain/history.js';
-import type { Clock, LiveUpdates, Repository } from '../domain/ports.js';
+import type {
+  Clock,
+  LiveUpdates,
+  Logger,
+  NotificationAction,
+  Notifier,
+  OpenNotification,
+  ReminderNotice,
+  Repository,
+  SoundPlayer,
+} from '../domain/ports.js';
 import {
   canResolve,
   canSnooze,
@@ -113,6 +123,10 @@ export interface ReminderService {
   onResumed(listener: () => void): void;
   // FR-27: every open reminder becomes missed at `at`, in one write.
   markOpenRemindersMissed(at: Date): Promise<void>;
+  // The daemon's stop has begun: no notification is shown and no
+  // notification action is taken from now on (AC 16). The stop itself ends
+  // the open notification's process.
+  beginStop(): void;
 }
 
 export interface ReminderServiceOptions {
@@ -123,6 +137,10 @@ export interface ReminderServiceOptions {
   startedAt: Date;
   // Every change is published here once written (SPEC §7 Events).
   events: LiveUpdates;
+  // A fire's notification and sound (FR-7, SPEC §5).
+  notifier: Notifier;
+  sound: SoundPlayer;
+  logger: Logger;
 }
 
 // FR-28: the values a reminder fired with stay with it until it closes.
@@ -134,6 +152,9 @@ export function createReminderService({
   config,
   startedAt,
   events,
+  notifier,
+  sound,
+  logger,
 }: ReminderServiceOptions): ReminderService {
   // The state SPEC §3.4 keeps in memory only.
   let intervalStart = startedAt;
@@ -150,6 +171,11 @@ export function createReminderService({
   // day sends the state even when nothing else changed.
   let tickDay = localDateOf(startedAt.toISOString());
   let newDay = false;
+  // SPEC §5 lifecycle: at most one notification, for the pending reminder.
+  let shown: { reminderId: string; notification: OpenNotification } | undefined;
+  // A reminder this step made pending, to notify once the step ends.
+  let fired: Reminder | undefined;
+  let stopping = false;
 
   function current(): DataFile {
     return unwritten ?? repository.data();
@@ -165,6 +191,7 @@ export function createReminderService({
       try {
         return await step();
       } finally {
+        followNotification();
         if (newDay || stateKey() !== before) events.stateChanged();
         newDay = false;
       }
@@ -264,6 +291,101 @@ export function createReminderService({
     return { snoozeMinutes, nagRepeatMinutes, maxNags };
   }
 
+  // After every step (SPEC §5 lifecycle, SR-13): the notification closes
+  // once its reminder leaves pending by any path, or a pause starts; a
+  // reminder the step fired plays the sound and gets a new one (FR-7).
+  function followNotification(): void {
+    const open = openReminderOf(current().reminders);
+    const stillShown =
+      shown !== undefined &&
+      fired === undefined &&
+      pausedUntil === undefined &&
+      open?.id === shown.reminderId &&
+      open.status === 'pending';
+    if (shown !== undefined && !stillShown) {
+      shown.notification.close();
+      shown = undefined;
+    }
+    const firing = fired;
+    fired = undefined;
+    if (firing === undefined || pausedUntil !== undefined || stopping) return;
+    sound.playReminder().catch((error: unknown) => {
+      logger.warn(`the reminder sound failed: ${messageOf(error)}`);
+    });
+    const notification = notifier.showReminder(noticeFor(firing));
+    shown = { reminderId: firing.id, notification };
+    void notification.outcome.then((action) =>
+      serialized(() => actOn(notification, firing.id, action)).catch(
+        (error: unknown) => {
+          logger.error(
+            `the notification action for reminder ${firing.id} failed: ${messageOf(error)}`,
+          );
+        },
+      ),
+    );
+  }
+
+  // FR-8: a suggestion is usable while its exercise exists and is not
+  // archived; a disabled one stays usable (A2).
+  function noticeFor(reminder: Reminder): ReminderNotice {
+    const { suggestion } = reminder;
+    const exercise = current().exercises.find(
+      ({ id }) => id === suggestion?.exerciseId,
+    );
+    return {
+      suggestion:
+        suggestion === undefined || exercise?.active !== true
+          ? undefined
+          : {
+              exerciseName: exercise.name,
+              amount: suggestion.amount,
+              unit: exercise.unit,
+            },
+      snoozeMinutes: firedValues(reminder).snoozeMinutes,
+    };
+  }
+
+  // FR-8–FR-11. An action from a notification that was closed or replaced is
+  // ignored (SR-13); a refused one changes nothing and is logged (A23).
+  async function actOn(
+    notification: OpenNotification,
+    reminderId: string,
+    action: NotificationAction | undefined,
+  ): Promise<void> {
+    if (stopping || shown?.notification !== notification) return;
+    if (action === undefined) {
+      // notify-send missing or failing is logged where it happens (AC 9).
+      if (!notification.shown) return;
+      // Q5: the reminder stays pending until a nag or a re-fire.
+      logger.info(
+        `the notification of reminder ${reminderId} ended without an action`,
+      );
+      return;
+    }
+    if (action === 'default') {
+      if (events.hasClients()) {
+        events.openLogForm(reminderId);
+      } else {
+        notifier.showNoTabHint();
+        events.warnNoTab();
+      }
+      return;
+    }
+    const resolve = {
+      done: resolveDone,
+      snooze: snoozeReminder,
+      skip: skipReminder,
+    }[action];
+    try {
+      await resolve(reminderId);
+    } catch (error) {
+      if (!(error instanceof RequestRefused)) throw error;
+      logger.warn(
+        `${action} from the notification of reminder ${reminderId} was refused: ${error.code}`,
+      );
+    }
+  }
+
   function findReminder(data: DataFile, id: string): Reminder {
     const reminder = data.reminders.find((stored) => stored.id === id);
     if (reminder === undefined) {
@@ -348,7 +470,7 @@ export function createReminderService({
 
   // FR-4, A5: at resume an open pending reminder re-fires, and so does a
   // snoozed one whose snooze ran out; undefined when nothing changes.
-  function resumedData(data: DataFile, now: Date): DataFile | undefined {
+  function resumedReminder(data: DataFile, now: Date): Reminder | undefined {
     const open = openReminderOf(data.reminders);
     if (
       open === undefined ||
@@ -356,7 +478,7 @@ export function createReminderService({
     ) {
       return undefined;
     }
-    return withReminder(data, refired(open, now));
+    return refired(open, now);
   }
 
   // FR-4: the interval restarts at the resume.
@@ -380,6 +502,89 @@ export function createReminderService({
     return true;
   }
 
+  // FR-8
+  async function resolveDone(
+    id: string,
+  ): Promise<{ reminder: Reminder; entries: LogEntry[] }> {
+    const now = clock.now();
+    const data = current();
+    const reminder = resolvable(data, id);
+    const { suggestion } = reminder;
+    const exercise = data.exercises.find(
+      ({ id: exerciseId }) => exerciseId === suggestion?.exerciseId,
+    );
+    // A suggestion whose exercise was deleted counts as none.
+    if (suggestion === undefined || exercise === undefined) {
+      throw new RequestRefused(
+        'no_suggestion',
+        'The reminder has no suggestion to log',
+      );
+    }
+    if (!exercise.active) {
+      throw new RequestRefused(
+        'exercise_archived',
+        'The suggested exercise is archived',
+      );
+    }
+    ensureEntryRoom(data, 1);
+
+    const entry: LogEntry = {
+      id: randomUUID(),
+      exerciseId: exercise.id,
+      amount: suggestion.amount,
+      at: now.toISOString(),
+      reminderId: reminder.id,
+    };
+    const resolved = closed(reminder, 'done', now);
+    await writeRequest({
+      ...withReminder(data, resolved),
+      entries: [...data.entries, entry],
+    });
+    followEntries(data, reminder, [now.getTime()], now);
+    publishEntries(data, [entry], true);
+    return { reminder: resolved, entries: [entry] };
+  }
+
+  // FR-10
+  async function snoozeReminder(id: string): Promise<Reminder> {
+    const now = clock.now();
+    const data = current();
+    const reminder = findReminder(data, id);
+    if (!canSnooze(reminder)) {
+      throw new RequestRefused(
+        'reminder_not_open',
+        `The reminder is ${reminder.status}`,
+      );
+    }
+    const snoozed: Reminder = {
+      ...reminder,
+      status: 'snoozed',
+      snoozeCount: reminder.snoozeCount + 1,
+      snoozedUntil: minutesAfter(
+        now,
+        firedValues(reminder).snoozeMinutes,
+      ).toISOString(),
+    };
+    await writeRequest(withReminder(data, snoozed));
+    events.changed('reminders');
+    return snoozed;
+  }
+
+  // FR-11; skipping a missed reminder moves nothing (A4).
+  async function skipReminder(id: string, reason?: string): Promise<Reminder> {
+    const now = clock.now();
+    const data = current();
+    const reminder = resolvable(data, id);
+    const skipped: Reminder = {
+      ...closed(reminder, 'skipped', now),
+      ...(reason !== undefined && { skipReason: reason }),
+    };
+    await writeRequest(withReminder(data, skipped));
+    if (isOpen(reminder)) closedOpenReminder(now);
+    events.changed('reminders');
+    return skipped;
+  }
+
   // One scheduler step: each reminder takes at most one step (§4.1 timing).
   async function step(now: Date): Promise<void> {
     const day = localDateOf(now.toISOString());
@@ -390,9 +595,11 @@ export function createReminderService({
     if (pausedUntil !== undefined) {
       // FR-4: nothing fires while paused; reaching `until` resumes.
       if (now < pausedUntil) return;
-      const next = resumedData(current(), now);
-      if (next !== undefined) {
-        await writeTransition(next);
+      const data = current();
+      const refire = resumedReminder(data, now);
+      if (refire !== undefined) {
+        await writeTransition(withReminder(data, refire));
+        fired = refire;
         events.changed('reminders');
       }
       resumed(now);
@@ -403,7 +610,9 @@ export function createReminderService({
     const open = openReminderOf(data.reminders);
     if (open !== undefined) {
       if (snoozeRanOut(open, now)) {
-        await writeTransition(withReminder(data, refired(open, now)));
+        const refire = refired(open, now);
+        await writeTransition(withReminder(data, refire));
+        fired = refire;
         events.changed('reminders');
       }
       return;
@@ -432,6 +641,7 @@ export function createReminderService({
       ...data,
       reminders: [...data.reminders, created],
     });
+    fired = created;
     events.changed('reminders');
   }
 
@@ -477,89 +687,11 @@ export function createReminderService({
       );
     },
 
-    // FR-8
-    done: (id) =>
-      serialized(async () => {
-        const now = clock.now();
-        const data = current();
-        const reminder = resolvable(data, id);
-        const { suggestion } = reminder;
-        const exercise = data.exercises.find(
-          ({ id: exerciseId }) => exerciseId === suggestion?.exerciseId,
-        );
-        // A suggestion whose exercise was deleted counts as none.
-        if (suggestion === undefined || exercise === undefined) {
-          throw new RequestRefused(
-            'no_suggestion',
-            'The reminder has no suggestion to log',
-          );
-        }
-        if (!exercise.active) {
-          throw new RequestRefused(
-            'exercise_archived',
-            'The suggested exercise is archived',
-          );
-        }
-        ensureEntryRoom(data, 1);
+    done: (id) => serialized(() => resolveDone(id)),
 
-        const entry: LogEntry = {
-          id: randomUUID(),
-          exerciseId: exercise.id,
-          amount: suggestion.amount,
-          at: now.toISOString(),
-          reminderId: reminder.id,
-        };
-        const resolved = closed(reminder, 'done', now);
-        await writeRequest({
-          ...withReminder(data, resolved),
-          entries: [...data.entries, entry],
-        });
-        followEntries(data, reminder, [now.getTime()], now);
-        publishEntries(data, [entry], true);
-        return { reminder: resolved, entries: [entry] };
-      }),
+    snooze: (id) => serialized(() => snoozeReminder(id)),
 
-    // FR-10
-    snooze: (id) =>
-      serialized(async () => {
-        const now = clock.now();
-        const data = current();
-        const reminder = findReminder(data, id);
-        if (!canSnooze(reminder)) {
-          throw new RequestRefused(
-            'reminder_not_open',
-            `The reminder is ${reminder.status}`,
-          );
-        }
-        const snoozed: Reminder = {
-          ...reminder,
-          status: 'snoozed',
-          snoozeCount: reminder.snoozeCount + 1,
-          snoozedUntil: minutesAfter(
-            now,
-            firedValues(reminder).snoozeMinutes,
-          ).toISOString(),
-        };
-        await writeRequest(withReminder(data, snoozed));
-        events.changed('reminders');
-        return snoozed;
-      }),
-
-    // FR-11; skipping a missed reminder moves nothing (A4).
-    skip: (id, reason) =>
-      serialized(async () => {
-        const now = clock.now();
-        const data = current();
-        const reminder = resolvable(data, id);
-        const skipped: Reminder = {
-          ...closed(reminder, 'skipped', now),
-          ...(reason !== undefined && { skipReason: reason }),
-        };
-        await writeRequest(withReminder(data, skipped));
-        if (isOpen(reminder)) closedOpenReminder(now);
-        events.changed('reminders');
-        return skipped;
-      }),
+    skip: (id, reason) => serialized(() => skipReminder(id, reason)),
 
     // FR-6, FR-28, A21, A22
     log: (request) =>
@@ -648,9 +780,11 @@ export function createReminderService({
           throw new RequestRefused('not_paused', 'Reminders are not paused');
         }
         const now = clock.now();
-        const next = resumedData(current(), now);
-        if (next !== undefined) {
-          await writeRequest(next);
+        const data = current();
+        const refire = resumedReminder(data, now);
+        if (refire !== undefined) {
+          await writeRequest(withReminder(data, refire));
+          fired = refire;
           events.changed('reminders');
         }
         resumed(now);
@@ -660,6 +794,10 @@ export function createReminderService({
 
     onResumed(listener) {
       resumedListeners.push(listener);
+    },
+
+    beginStop() {
+      stopping = true;
     },
 
     markOpenRemindersMissed: (at) =>
@@ -742,4 +880,8 @@ function closed(
     status,
     resolvedAt: now.toISOString(),
   };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : 'unknown error';
 }

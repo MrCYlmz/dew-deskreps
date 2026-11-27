@@ -29,10 +29,16 @@ export interface EventHub extends LiveUpdates {
 
 export interface EventHubOptions {
   clock: Clock;
+  // Runs once, when no tab has connected by the end of the grace period
+  // (FR-9).
+  onNoTabAfterGrace: () => void;
 }
 
 // Created when the daemon starts: the no-tab grace period counts from then.
-export function createEventHub({ clock }: EventHubOptions): EventHub {
+export function createEventHub({
+  clock,
+  onNoTabAfterGrace,
+}: EventHubOptions): EventHub {
   // Each client with the function that ends its stream.
   const clients = new Map<SSEStreamingApi, () => void>();
   let readState: (() => StateResponse) | undefined;
@@ -43,7 +49,10 @@ export function createEventHub({ clock }: EventHubOptions): EventHub {
   // Runs once, so a tab closing later never brings the warning back (A31).
   const stopGracePeriod = clock.every(NO_TAB_GRACE_MS, () => {
     stopGracePeriod();
-    if (!tabConnected) warnedNoTab = true;
+    if (!tabConnected) {
+      warnedNoTab = true;
+      onNoTabAfterGrace();
+    }
     return Promise.resolve();
   });
 

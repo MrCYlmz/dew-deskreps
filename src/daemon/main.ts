@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 
+import { runProgram } from '../notify/programs.js';
 import { createSystemClock, wallClock } from './clock.js';
 import { createFileLogger } from './logger.js';
 import { daemonPaths } from './paths.js';
@@ -24,5 +25,6 @@ const { exited } = runDaemon({
   clock: createSystemClock(logger),
   logger,
   process,
+  tools: { path: process.env.PATH, run: runProgram },
 });
 process.exit(await exited);
