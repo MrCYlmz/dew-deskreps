@@ -7,6 +7,9 @@ import { runProgram } from '../../src/notify/programs.js';
 
 const node = process.execPath;
 
+// SPEC §5 hardening (review S3): output kept per child.
+const OUTPUT_CAP_BYTES = 64 * 1024;
+
 function script(source: string, ...args: string[]): string[] {
   return ['-e', source, ...args];
 }
@@ -58,6 +61,25 @@ describe('runProgram (AC 4)', () => {
       '1',
       process.env.PATH,
     ]);
+  });
+
+  // S3: 1 MiB is far beyond a pipe's buffer, so a parent that stopped
+  // reading would leave the child blocked on its write and never exiting.
+  test('a program printing more than 64 KiB exits normally and at most 64 KiB of its output is kept', async () => {
+    const run = runProgram(
+      node,
+      script(
+        "process.stdout.write('x'.repeat(1024 * 1024)); process.exitCode = 3",
+      ),
+    );
+
+    const exit = await run.exit;
+
+    expect(exit.kind === 'exited' && exit.code).toBe(3);
+    expect(
+      exit.kind === 'exited' && Buffer.byteLength(exit.stdout),
+    ).toBeLessThanOrEqual(OUTPUT_CAP_BYTES);
+    expect(exit.kind === 'exited' && exit.stdout.length).toBeGreaterThan(0);
   });
 
   test('a program that cannot be started is reported as failed, not thrown', async () => {
