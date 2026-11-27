@@ -28,8 +28,12 @@ export const SCHEDULER_TICK_MS = 15_000;
 export const NO_TAB_GRACE_MS = 60_000;
 export const SSE_HEARTBEAT_MS = 25_000;
 export const MAX_SSE_STREAMS = 8;
+export const WAKE_GAP_MS = 60_000;
 export const DAILY_BACKUPS = 7;
 export const SET_ASIDE_INVALID_FILES = 5;
+
+// FR-4: the longest pause, by minutes or by `until`.
+export const MAX_PAUSE_MINUTES = 1440;
 
 // Fixed values of SPEC §2 logs and the clean stop (decision Q4).
 export const LOG_ROTATE_BYTES = 1024 * 1024;

@@ -722,6 +722,9 @@ describe('every registered route', () => {
         'POST /api/reminders/:id/done',
         'POST /api/reminders/:id/snooze',
         'POST /api/reminders/:id/skip',
+        // GH-21 AC 17
+        'POST /api/pause',
+        'POST /api/resume',
       ]),
     );
   });

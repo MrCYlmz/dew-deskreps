@@ -102,7 +102,10 @@ export function stateResponse(
         ? null
         : reminderResponse(state.openReminder),
     nextDueAt: state.nextDueAt?.toISOString() ?? null,
-    pause: null,
+    pause:
+      state.pausedUntil === undefined
+        ? null
+        : { until: state.pausedUntil.toISOString() },
     meeting: { inMeeting: false, since: null, source: null },
     suggestion:
       state.suggestion === undefined

@@ -7,15 +7,18 @@ import type { Repository } from '../domain/ports.js';
 import {
   DoneRequestSchema,
   EntriesQuerySchema,
+  PauseRequestSchema,
   PostEntriesRequestSchema,
   ReminderIdParamsSchema,
   RemindersQuerySchema,
+  ResumeRequestSchema,
   SkipRequestSchema,
   SnoozeRequestSchema,
   type ConfigResponse,
   type DoneResponse,
   type EntriesResponse,
   type ExercisesResponse,
+  type PauseResponse,
   type PostEntriesResponse,
   type RemindersResponse,
   type SkipResponse,
@@ -152,6 +155,25 @@ export function registerRoutes(
       );
       const body: SkipResponse = { reminder: reminderResponse(skipped) };
       return c.json(body);
+    },
+  );
+
+  app.post(
+    '/api/pause',
+    zValidator('json', PauseRequestSchema, rejectInvalid, plainMessages),
+    async (c) => {
+      const until = await reminders.pause(c.req.valid('json'));
+      const body: PauseResponse = { pause: { until: until.toISOString() } };
+      return c.json(body);
+    },
+  );
+
+  app.post(
+    '/api/resume',
+    zValidator('json', ResumeRequestSchema, rejectInvalid, plainMessages),
+    async (c) => {
+      await reminders.resume();
+      return c.body(null, 204);
     },
   );
 }

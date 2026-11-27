@@ -22,12 +22,13 @@ import {
 } from '../../src/api/contract.js';
 import { runDaemon, type DaemonRun } from '../../src/daemon/startup.js';
 import { DataFileSchema, type DataFile } from '../../src/domain/types.js';
-import { MINUTE, sessionStart } from '../helpers/app.js';
+import { instant, MINUTE, sessionStart } from '../helpers/app.js';
 import {
   dataFile,
   exercise,
   makeTempDir,
   modeOf,
+  reminder,
   removeTempDir,
   writeDataFile,
 } from '../helpers/data-file.js';
@@ -1061,5 +1062,105 @@ describe('a clean stop with tabs connected (GH-22 AC 12)', () => {
     await started.run.exited;
 
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+// GH-21 AC 15 (FR-27, decision Q2): the open reminders of the previous run
+// are marked missed at the startup time while loading, before any request is
+// answered and before the first tick.
+describe('restart (GH-21 AC 15, FR-27)', () => {
+  const leftPending = reminder({
+    scheduledFor: '2026-11-18T16:00:00.000Z',
+    fireTime: '2026-11-18T16:00:00.000Z',
+    firedAt: '2026-11-18T16:00:00.000Z',
+    status: 'pending',
+  });
+  const leftSnoozed = reminder({
+    scheduledFor: '2026-11-18T17:00:00.000Z',
+    fireTime: '2026-11-18T17:00:00.000Z',
+    firedAt: '2026-11-18T17:00:00.000Z',
+    status: 'snoozed',
+    snoozedUntil: '2026-11-18T17:10:00.000Z',
+    snoozeCount: 1,
+  });
+  const leftDone = reminder({
+    scheduledFor: '2026-11-18T15:00:00.000Z',
+    fireTime: '2026-11-18T15:00:00.000Z',
+    firedAt: '2026-11-18T15:00:00.000Z',
+    status: 'done',
+    resolvedAt: '2026-11-18T15:01:00.000Z',
+  });
+
+  function leftByLastRun(): DataFile {
+    return dataFile({
+      exercises: [exercise()],
+      reminders: [leftDone, leftPending, leftSnoozed],
+    });
+  }
+
+  async function storedData(where: Folders): Promise<DataFile> {
+    return DataFileSchema.parse(
+      JSON.parse(await readFile(join(where.dataDir, 'data.json'), 'utf8')),
+    );
+  }
+
+  test('open reminders are missed with missedAt the startup time before the first tick; closed ones stay', async () => {
+    const where = await folders();
+    await writeDataFile(where.dataDir, leftByLastRun());
+
+    await startLoaded(where);
+
+    const stored = await storedData(where);
+    for (const left of [leftPending, leftSnoozed]) {
+      const marked = stored.reminders.find(({ id }) => id === left.id);
+      expect(marked?.status, left.status).toBe('missed');
+      expect(instant(marked?.missedAt), left.status).toBe(
+        sessionStart.getTime(),
+      );
+    }
+    expect(stored.reminders.find(({ id }) => id === leftDone.id)).toEqual(
+      leftDone,
+    );
+  });
+
+  test('a request held during loading sees no open reminder and the first reminder due per FR-1', async () => {
+    const where = await folders();
+    // Today's backup exists, so the startup write rotates nothing: a rotation
+    // would copy data.json, which is still the pipe.
+    const backup = join(where.dataDir, 'data.json.bak.1');
+    await writeDataFile(where.dataDir, dataFile());
+    await rename(join(where.dataDir, 'data.json'), backup);
+    await utimes(backup, sessionStart, sessionStart);
+    const pipe = blockLoading(where);
+    const started = start(where);
+    const port = await listening(started.run);
+    const held = fetch(url(port, '/api/state'));
+
+    await writeFile(pipe, JSON.stringify(leftByLastRun()));
+    const response = await held;
+
+    expect(response.status).toBe(200);
+    const state = StateResponseSchema.parse(await response.json());
+    expect(state.openReminder).toBeNull();
+    expect(instant(state.nextDueAt ?? undefined)).toBe(
+      sessionStart.getTime() + 60 * MINUTE,
+    );
+  });
+
+  test('the first reminder of the new session fires intervalMinutes after the start', async () => {
+    const where = await folders();
+    await writeDataFile(where.dataDir, leftByLastRun());
+    const started = await startLoaded(where);
+
+    await started.clock.runFor(60 * MINUTE);
+
+    const response = await fetch(url(started.port, '/api/state'));
+    const state = StateResponseSchema.parse(await response.json());
+    expect(state.openReminder?.status).toBe('pending');
+    expect(instant(state.openReminder?.scheduledFor)).toBe(
+      sessionStart.getTime() + 60 * MINUTE,
+    );
+    const stored = await storedData(where);
+    expect(stored.reminders).toHaveLength(4);
   });
 });

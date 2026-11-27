@@ -347,6 +347,36 @@ export const SkipResponseSchema = z.strictObject({
 });
 export type SkipResponse = z.infer<typeof SkipResponseSchema>;
 
+// POST /api/pause
+// Either `minutes` or `until`, never both. An `until` not in the future or
+// more than 24 h ahead is refused by the service with invalid_request (A5).
+
+export const PauseRequestSchema = z.union(
+  [
+    z.strictObject({
+      minutes: boundedInteger(1, 1440),
+    }),
+    z.strictObject({
+      until: TimestampSchema,
+    }),
+  ],
+  { error: 'must hold either minutes or until' },
+);
+export type PauseRequest = z.infer<typeof PauseRequestSchema>;
+
+export const PauseResponseSchema = z.strictObject({
+  pause: z.strictObject({
+    until: TimestampSchema,
+  }),
+});
+export type PauseResponse = z.infer<typeof PauseResponseSchema>;
+
+// POST /api/resume
+// 204 with no body.
+
+export const ResumeRequestSchema = z.strictObject({});
+export type ResumeRequest = z.infer<typeof ResumeRequestSchema>;
+
 // GET /api/events: the data of each Server-Sent Event, by event name (SR-6).
 
 // `state`: the GET /api/state body.

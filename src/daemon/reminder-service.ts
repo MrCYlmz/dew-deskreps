@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import type { Config } from '../config.js';
+import { MAX_PAUSE_MINUTES, type Config } from '../config.js';
 import {
   historyPage,
   localDateOf,
@@ -35,6 +35,7 @@ export type RefusalCode =
   | 'no_suggestion'
   | 'exercise_archived'
   | 'limit_reached'
+  | 'not_paused'
   | 'storage_error';
 
 // A request the service turns down and changes nothing for; the code is the
@@ -58,6 +59,7 @@ export interface ReminderState {
   startedAt: Date;
   openReminder: Reminder | undefined;
   nextDueAt: Date | undefined;
+  pausedUntil: Date | undefined;
   suggestion: Suggestion | undefined;
   warnings: ServiceWarning[];
 }
@@ -75,6 +77,9 @@ export interface NewEntries {
   reminderId?: string | undefined;
 }
 
+// FR-4: a pause for a number of minutes or until a time.
+export type PauseRequest = { minutes: number } | { until: string };
+
 export interface EntryFilter extends HistoryWindow {
   exerciseId?: string | undefined;
 }
@@ -87,6 +92,9 @@ export interface ReminderService {
   // One scheduler step (SPEC §4.1 timing); resolves even when its write
   // fails (§3.5).
   tick(): Promise<void>;
+  // The scheduler step after a wake, `sleptMs` after the step before
+  // (FR-5, A6).
+  wake(sleptMs: number): Promise<void>;
   state(): ReminderState;
   entries(filter: EntryFilter): HistoryPage<LogEntry>;
   reminders(filter: ReminderFilter): HistoryPage<Reminder>;
@@ -96,6 +104,15 @@ export interface ReminderService {
   log(
     request: NewEntries,
   ): Promise<{ entries: LogEntry[]; reminder: Reminder | undefined }>;
+  // Resolves to the pause's end.
+  pause(request: PauseRequest): Promise<Date>;
+  resume(): Promise<void>;
+  isPaused(): boolean;
+  // Runs after each manual resume and each resume at `until`, once the
+  // resume's changes are made; not when a long sleep ends a pause.
+  onResumed(listener: () => void): void;
+  // FR-27: every open reminder becomes missed at `at`, in one write.
+  markOpenRemindersMissed(at: Date): Promise<void>;
 }
 
 export interface ReminderServiceOptions {
@@ -121,6 +138,8 @@ export function createReminderService({
   // The state SPEC §3.4 keeps in memory only.
   let intervalStart = startedAt;
   let firedWith: { reminderId: string; values: FiredWith } | undefined;
+  let pausedUntil: Date | undefined;
+  const resumedListeners: (() => void)[] = [];
   // A scheduler transition whose write failed, written with the next write
   // (§3.5).
   let unwritten: DataFile | undefined;
@@ -236,8 +255,7 @@ export function createReminderService({
 
   function firedValues(reminder: Reminder): FiredWith {
     if (firedWith?.reminderId === reminder.id) return firedWith.values;
-    // An open reminder from an earlier run, until FR-27 (#21) marks those
-    // missed at startup.
+    // An open reminder this service did not fire.
     return configuredValues();
   }
 
@@ -302,9 +320,13 @@ export function createReminderService({
     return {
       startedAt,
       openReminder,
-      // §7, A49: no next due time while a reminder is open or the limit
-      // stands.
-      nextDueAt: openReminder === undefined && !limited ? dueAt() : undefined,
+      // §7, A49: no next due time while a reminder is open, the daemon is
+      // paused or the limit stands.
+      nextDueAt:
+        openReminder === undefined && pausedUntil === undefined && !limited
+          ? dueAt()
+          : undefined,
+      pausedUntil,
       suggestion: placeholderSuggestion(data.exercises, data.reminders),
       warnings: [
         ...(limited ? (['data_limit_reached'] as const) : []),
@@ -324,56 +346,110 @@ export function createReminderService({
     return filter;
   }
 
+  // FR-4, A5: at resume an open pending reminder re-fires, and so does a
+  // snoozed one whose snooze ran out; undefined when nothing changes.
+  function resumedData(data: DataFile, now: Date): DataFile | undefined {
+    const open = openReminderOf(data.reminders);
+    if (
+      open === undefined ||
+      (open.status !== 'pending' && !snoozeRanOut(open, now))
+    ) {
+      return undefined;
+    }
+    return withReminder(data, refired(open, now));
+  }
+
+  // FR-4: the interval restarts at the resume.
+  function resumed(now: Date): void {
+    pausedUntil = undefined;
+    intervalStart = now;
+    for (const listener of resumedListeners) listener();
+  }
+
+  // Resolves to whether any reminder was marked.
+  async function markMissed(at: Date): Promise<boolean> {
+    const data = current();
+    firedWith = undefined;
+    if (!data.reminders.some(isOpen)) return false;
+    await writeTransition({
+      ...data,
+      reminders: data.reminders.map((reminder) =>
+        isOpen(reminder) ? missed(reminder, at) : reminder,
+      ),
+    });
+    return true;
+  }
+
+  // One scheduler step: each reminder takes at most one step (§4.1 timing).
+  async function step(now: Date): Promise<void> {
+    const day = localDateOf(now.toISOString());
+    if (day !== tickDay) {
+      tickDay = day;
+      newDay = true;
+    }
+    if (pausedUntil !== undefined) {
+      // FR-4: nothing fires while paused; reaching `until` resumes.
+      if (now < pausedUntil) return;
+      const next = resumedData(current(), now);
+      if (next !== undefined) {
+        await writeTransition(next);
+        events.changed('reminders');
+      }
+      resumed(now);
+      return;
+    }
+
+    const data = current();
+    const open = openReminderOf(data.reminders);
+    if (open !== undefined) {
+      if (snoozeRanOut(open, now)) {
+        await writeTransition(withReminder(data, refired(open, now)));
+        events.changed('reminders');
+      }
+      return;
+    }
+
+    const due = dueAt();
+    if (now < due) return;
+    if (data.reminders.length >= MAX_REMINDERS) {
+      reminderLimitHit = true;
+      return;
+    }
+    reminderLimitHit = false;
+    const suggestion = placeholderSuggestion(data.exercises, data.reminders);
+    const created: Reminder = {
+      id: randomUUID(),
+      scheduledFor: due.toISOString(),
+      fireTime: now.toISOString(),
+      firedAt: now.toISOString(),
+      status: 'pending',
+      snoozeCount: 0,
+      nagCount: 0,
+      ...(suggestion !== undefined && { suggestion }),
+    };
+    firedWith = { reminderId: created.id, values: configuredValues() };
+    await writeTransition({
+      ...data,
+      reminders: [...data.reminders, created],
+    });
+    events.changed('reminders');
+  }
+
   return {
-    tick: () =>
+    tick: () => serialized(() => step(clock.now())),
+
+    wake: (sleptMs) =>
       serialized(async () => {
         const now = clock.now();
-        const day = localDateOf(now.toISOString());
-        if (day !== tickDay) {
-          tickDay = day;
-          newDay = true;
-        }
-        const data = current();
-        const open = openReminderOf(data.reminders);
-        if (open !== undefined) {
-          if (
-            open.status === 'snoozed' &&
-            open.snoozedUntil !== undefined &&
-            Date.parse(open.snoozedUntil) <= now.getTime()
-          ) {
-            await writeTransition(withReminder(data, refired(open, now)));
-            events.changed('reminders');
-          }
+        if (sleptMs < config().intervalMinutes * MS_PER_MINUTE) {
+          await step(now);
           return;
         }
-
-        const due = dueAt();
-        if (now < due) return;
-        if (data.reminders.length >= MAX_REMINDERS) {
-          reminderLimitHit = true;
-          return;
-        }
-        reminderLimitHit = false;
-        const suggestion = placeholderSuggestion(
-          data.exercises,
-          data.reminders,
-        );
-        const created: Reminder = {
-          id: randomUUID(),
-          scheduledFor: due.toISOString(),
-          fireTime: now.toISOString(),
-          firedAt: now.toISOString(),
-          status: 'pending',
-          snoozeCount: 0,
-          nagCount: 0,
-          ...(suggestion !== undefined && { suggestion }),
-        };
-        firedWith = { reminderId: created.id, values: configuredValues() };
-        await writeTransition({
-          ...data,
-          reminders: [...data.reminders, created],
-        });
-        events.changed('reminders');
+        // FR-5, A6, A26: a long sleep is handled like a restart; the pause
+        // ends without the resume steps.
+        pausedUntil = undefined;
+        if (await markMissed(now)) events.changed('reminders');
+        closedOpenReminder(now);
       }),
 
     state: currentState,
@@ -554,7 +630,66 @@ export function createReminderService({
         publishEntries(data, entries, resolved !== undefined);
         return { entries, reminder: resolved };
       }),
+
+    // FR-4, A5; pausing while paused replaces the end.
+    pause: (request) =>
+      serialized(() => {
+        const now = clock.now();
+        pausedUntil =
+          'minutes' in request
+            ? minutesAfter(now, request.minutes)
+            : requestedPauseEnd(request.until, now);
+        return Promise.resolve(pausedUntil);
+      }),
+
+    resume: () =>
+      serialized(async () => {
+        if (pausedUntil === undefined) {
+          throw new RequestRefused('not_paused', 'Reminders are not paused');
+        }
+        const now = clock.now();
+        const next = resumedData(current(), now);
+        if (next !== undefined) {
+          await writeRequest(next);
+          events.changed('reminders');
+        }
+        resumed(now);
+      }),
+
+    isPaused: () => pausedUntil !== undefined,
+
+    onResumed(listener) {
+      resumedListeners.push(listener);
+    },
+
+    markOpenRemindersMissed: (at) =>
+      serialized(async () => {
+        await markMissed(at);
+      }),
   };
+}
+
+// A5: in the future and at most MAX_PAUSE_MINUTES ahead.
+function requestedPauseEnd(until: string, now: Date): Date {
+  const end = new Date(until);
+  if (end <= now) {
+    throw new RequestRefused('invalid_request', 'until must be in the future');
+  }
+  if (end > minutesAfter(now, MAX_PAUSE_MINUTES)) {
+    throw new RequestRefused(
+      'invalid_request',
+      `until must be at most ${String(MAX_PAUSE_MINUTES / 60)} hours ahead`,
+    );
+  }
+  return end;
+}
+
+function snoozeRanOut(reminder: Reminder, now: Date): boolean {
+  return (
+    reminder.status === 'snoozed' &&
+    reminder.snoozedUntil !== undefined &&
+    Date.parse(reminder.snoozedUntil) <= now.getTime()
+  );
 }
 
 function minutesAfter(time: Date, minutes: number): Date {
@@ -584,6 +719,15 @@ function refired(reminder: Reminder, now: Date): Reminder {
     status: 'pending',
     firedAt: now.toISOString(),
     nagCount: 0,
+  };
+}
+
+// FR-27, FR-28: snoozedUntil goes with the snoozed status.
+function missed(reminder: Reminder, at: Date): Reminder {
+  return {
+    ...withoutSnoozedUntil(reminder),
+    status: 'missed',
+    missedAt: at.toISOString(),
   };
 }
 
