@@ -1293,7 +1293,7 @@ describe('marking the open reminders missed (AC 14, FR-27)', () => {
       clock,
       config: () => testConfig,
       startedAt: startup,
-      events: createEventHub({ clock }),
+      events: createEventHub({ clock, onNoTabAfterGrace: () => undefined }),
       notifier: new FakeNotifier(),
       sound: new FakeSoundPlayer(),
       logger: new RecordingLogger(),
@@ -1828,12 +1828,15 @@ describe('stale and dismissed notifications (GH-4 AC 13, SR-13)', () => {
     const app = await open();
     const fired = await fireFirst(app);
 
-    app.notifier.last().finish();
+    app.notifier.last().failToShow();
     await outcomeHandled(app);
 
     expect((await storedReminder(app, fired.id)).status).toBe('pending');
     expect(app.sound.plays).toBe(1);
     expect((await app.state()).warnings).toEqual([]);
+    expect(
+      app.logger.messages('info').filter((line) => line.includes(fired.id)),
+    ).toEqual([]);
   });
 
   test('a dismissed notification is logged at info with the reminder id and no exercise data (AC 13, SR-19)', async () => {

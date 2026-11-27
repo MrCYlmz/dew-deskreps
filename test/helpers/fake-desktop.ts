@@ -12,11 +12,10 @@ import type {
 export class FakeNotification implements OpenNotification {
   readonly notice: ReminderNotice;
   readonly outcome: Promise<NotificationAction | undefined>;
-  // On screen unless a test sets it false: notify-send missing or failing.
-  shown = true;
   #resolve: (action: NotificationAction | undefined) => void;
   #closed = false;
   #finished = false;
+  #shown = true;
 
   constructor(notice: ReminderNotice) {
     this.notice = notice;
@@ -33,6 +32,11 @@ export class FakeNotification implements OpenNotification {
     this.#closed = true;
   }
 
+  // False once the test made it fail to reach the screen.
+  get shown(): boolean {
+    return this.#shown;
+  }
+
   get closed(): boolean {
     return this.#closed;
   }
@@ -42,11 +46,17 @@ export class FakeNotification implements OpenNotification {
     return !this.#closed && !this.#finished;
   }
 
-  // The user chose an action, or with none it was dismissed or could not be
-  // shown.
+  // The user chose an action, or with none dismissed it.
   finish(action?: NotificationAction): void {
     this.#finished = true;
     this.#resolve(action);
+  }
+
+  // It never reached the screen: no usable notify-send, a start that failed
+  // or a non-zero exit (SPEC §5).
+  failToShow(): void {
+    this.#shown = false;
+    this.finish();
   }
 }
 

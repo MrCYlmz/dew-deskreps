@@ -66,6 +66,7 @@ function setUp(
     run: programs.run,
     config: () => config,
     logger,
+    onWarningsChanged: () => undefined,
   });
   return {
     programs,

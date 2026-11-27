@@ -97,7 +97,10 @@ export async function openTestApp(
   const logger = new RecordingLogger();
   // Created when the daemon starts, which the no-tab grace period counts
   // from (FR-9).
-  const events = createEventHub({ clock });
+  const events = createEventHub({
+    clock,
+    onNoTabAfterGrace: () => undefined,
+  });
   const notifier = new FakeNotifier();
   const sound = new FakeSoundPlayer();
   const reminders = createReminderService({
@@ -112,6 +115,7 @@ export async function openTestApp(
   });
   const app = createApp({
     port: () => appPort,
+    desktopWarnings: () => [],
     repository,
     reminders: options.reminders?.(reminders) ?? reminders,
     events,
