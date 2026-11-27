@@ -1,4 +1,4 @@
-import type { DataFile } from './types.js';
+import type { DataFile, Unit } from './types.js';
 
 export interface Clock {
   now(): Date;
@@ -38,4 +38,37 @@ export interface LiveUpdates {
   stateChanged(): void;
   // Stored data of that kind changed: every client refetches it.
   changed(kind: ChangeKind): void;
+}
+
+// The actions of a reminder notification; `default` is the body click
+// (SPEC §5, FR-9).
+export type NotificationAction = 'default' | 'done' | 'snooze' | 'skip';
+
+// What a reminder notification shows (FR-7).
+export interface ReminderNotice {
+  // Undefined without a usable suggestion: none, or its exercise deleted or
+  // archived (FR-8). A disabled exercise stays usable (A2).
+  suggestion: { exerciseName: string; amount: number; unit: Unit } | undefined;
+  // The value the reminder fired with (FR-28).
+  snoozeMinutes: number;
+}
+
+export interface OpenNotification {
+  // The chosen action; undefined when dismissed, closed or not shown. Never
+  // rejects. An action can still arrive after close(): the caller ignores it
+  // (SR-13).
+  readonly outcome: Promise<NotificationAction | undefined>;
+  close(): void;
+}
+
+// Desktop notifications (SPEC §5).
+export interface Notifier {
+  showReminder(notice: ReminderNotice): OpenNotification;
+  // The no-tab hint of FR-9.
+  showNoTabHint(): void;
+}
+
+export interface SoundPlayer {
+  // Resolves once the sound has played or failed; never rejects.
+  playReminder(): Promise<void>;
 }

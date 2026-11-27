@@ -11,7 +11,7 @@ import {
 import type { Logger, Repository } from '../domain/ports.js';
 import { describeForLog } from '../storage/errors.js';
 import { errorResponse } from './errors.js';
-import { stateResponse } from './responses.js';
+import { stateResponse, type RaisedWarning } from './responses.js';
 import { registerRoutes } from './routes.js';
 import { escapeControlCharacters } from '../domain/issues.js';
 import { securityBaseline } from './security.js';
@@ -28,6 +28,8 @@ export interface AppDeps {
   events: EventHub;
   config: () => Config;
   logger: Logger;
+  // The warnings of the desktop adapters (SPEC §5), for the state body.
+  desktopWarnings?: () => readonly RaisedWarning[];
 }
 
 export function createApp(deps: AppDeps): Hono {
@@ -37,7 +39,11 @@ export function createApp(deps: AppDeps): Hono {
   app.use('*', ...securityBaseline(deps.port));
 
   const { reminders, events } = deps;
-  const state = () => stateResponse(reminders.state(), events.warnings());
+  const state = () =>
+    stateResponse(reminders.state(), [
+      ...(deps.desktopWarnings?.() ?? []),
+      ...events.warnings(),
+    ]);
   events.readStateFrom(state);
   registerRoutes(app, { ...deps, state });
 

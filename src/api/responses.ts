@@ -87,9 +87,17 @@ const WARNING_MESSAGES = {
   storage_write_failed: 'The data file could not be written',
   no_tab_connected:
     'No DeskReps tab is open; keep one open in a pinned tab to log from notifications',
+  notify_send_missing:
+    'notify-send was not found; reminders show in the web UI only. Install libnotify for desktop notifications',
+  notify_send_too_old:
+    'notify-send is older than 0.8 or reports no version; reminders show in the web UI only. Update libnotify for desktop notifications',
+  sound_player_missing:
+    'Neither pw-play nor paplay was found; reminders play no sound',
+  sound_file_unusable:
+    'The configured sound file cannot be played; the bundled sound plays instead',
 } satisfies Partial<Record<WarningCode, string>>;
 
-type RaisedWarning = keyof typeof WARNING_MESSAGES;
+export type RaisedWarning = keyof typeof WARNING_MESSAGES;
 
 export function stateResponse(
   state: ReminderState,
