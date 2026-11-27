@@ -65,12 +65,16 @@ export function ReminderCard({
     }
   }, [askingWhy]);
 
-  // A failed skip closes the picker, so its error shows by the buttons. A
-  // layout effect, so the picker never shows next to the error.
+  // A failed skip closes the picker, so its error shows by the buttons, and
+  // focus goes to Skip next to it. A layout effect, so the picker never shows
+  // next to the error.
   useLayoutEffect(() => {
     if (busy || !skipSent.current) return;
     skipSent.current = false;
-    if (error) setAskingWhy(false);
+    if (error) {
+      focusSkipOnClose.current = true;
+      setAskingWhy(false);
+    }
   }, [busy, error]);
 
   const pending = status === 'pending';

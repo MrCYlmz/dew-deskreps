@@ -35,29 +35,39 @@ export function PauseControl({
   const [untilTyped, setUntilTyped] = useState('');
   // Set when the user pauses or resumes here, so only the pause change that
   // follows moves focus, not one from another client or the clock.
-  const ownAction = useRef(false);
+  const ownAction = useRef<'pause' | 'resume' | null>(null);
+  const statusRef = useRef<HTMLParagraphElement | null>(null);
   // Pausing moves focus to the "Paused until" line, resuming to the heading:
   // each is the section's only tabindex -1 element in its state. Focus whose
   // element went with the change moves there too.
   const sectionRef = useFocusOnChange<HTMLElement>(
     pausedUntil ?? 'not paused',
     (section) =>
-      ownAction.current || !section.contains(document.activeElement)
+      ownAction.current !== null || !section.contains(document.activeElement)
         ? section.querySelector<HTMLElement>('[tabindex="-1"]')
         : null,
   );
 
   // Runs after the focus move above, which reads the flag first.
   useEffect(() => {
-    ownAction.current = false;
+    ownAction.current = null;
   }, [pausedUntil]);
 
+  // A pause that succeeds while paused may leave the end as it was, so no
+  // pause change follows: focus goes to the "Paused until" line now, which
+  // stays the focused element if the end then changes.
   useEffect(() => {
-    if (error) ownAction.current = false;
-  }, [error]);
+    if (busy || ownAction.current === null) return;
+    if (error) {
+      ownAction.current = null;
+    } else if (ownAction.current === 'pause' && statusRef.current) {
+      ownAction.current = null;
+      statusRef.current.focus();
+    }
+  }, [busy, error]);
 
   const pause = (request: PauseRequest) => {
-    ownAction.current = true;
+    ownAction.current = 'pause';
     onPause(request);
   };
 
@@ -168,14 +178,14 @@ export function PauseControl({
       {paused && (
         <>
           <div class="pause-status">
-            <p class="pause-status__text" tabindex={-1}>
+            <p ref={statusRef} class="pause-status__text" tabindex={-1}>
               {`Paused until ${pausedUntil}`}
             </p>
             <Button
               variant="primary"
               busy={busy}
               onClick={() => {
-                ownAction.current = true;
+                ownAction.current = 'resume';
                 onResume();
               }}
             >
