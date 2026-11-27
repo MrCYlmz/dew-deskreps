@@ -332,7 +332,11 @@ describe('a wake after a sleep shorter than intervalMinutes (AC 12, FR-5)', () =
 
     await sleepUntilTick(app, 60 * MINUTE - SCHEDULER_TICK_MS);
 
-    expect(await openReminder(app)).toEqual(fired);
+    // The wake takes its one nag step (GH-8 AC 7), so only the id and the
+    // status are fixed here.
+    const after = await openReminder(app);
+    expect(after.id).toBe(fired.id);
+    expect(after.status).toBe('pending');
   });
 
   test('a pause whose until passed during the sleep ends on the first tick with the resume rules', async () => {

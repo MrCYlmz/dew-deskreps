@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { ReminderSchema } from '../../src/api/contract.js';
 import { createEventHub } from '../../src/api/sse.js';
@@ -1597,12 +1597,12 @@ describe('a fire shows a notification and plays the sound (GH-4 AC 6, FR-7)', ()
     expect(app.sound.plays).toBe(0);
   });
 
-  test('later ticks while the reminder stays pending show nothing more', async () => {
+  test('later ticks before its first nag is due show nothing more', async () => {
     const app = await open();
     await fireFirst(app);
 
     await tickAt(app, minutesAfter(firstDue, 1));
-    await tickAt(app, minutesAfter(firstDue, 30));
+    await tickAt(app, minutesAfter(firstDue, 4.75));
     await settle();
 
     expect(app.notifier.shown).toHaveLength(1);
@@ -1808,7 +1808,7 @@ describe('actions chosen on the notification (GH-4 ACs 10–12)', () => {
 });
 
 describe('stale and dismissed notifications (GH-4 AC 13, SR-13)', () => {
-  test('a dismissed notification changes nothing and none is shown again before the next fire', async () => {
+  test('a dismissed notification changes nothing and none is shown again before the next nag', async () => {
     const app = await open();
     const fired = await fireFirst(app);
     const before = await storedReminder(app, fired.id);
@@ -1816,7 +1816,7 @@ describe('stale and dismissed notifications (GH-4 AC 13, SR-13)', () => {
     app.notifier.last().finish();
     await outcomeHandled(app);
     await tickAt(app, minutesAfter(firstDue, 1));
-    await tickAt(app, minutesAfter(firstDue, 45));
+    await tickAt(app, minutesAfter(firstDue, 4.75));
     await settle();
 
     expect(await storedReminder(app, fired.id)).toEqual(before);
@@ -2096,5 +2096,885 @@ describe('pause and resume (GH-4 AC 15, FR-4)', () => {
 
     expect(app.notifier.shown).toEqual([]);
     expect(app.sound.plays).toBe(0);
+  });
+});
+
+// GH-8 (FR-12, FR-28, SPEC §5 lifecycle, SR-13): a pending reminder nags
+// every nagRepeatMinutes, up to maxNags times, then becomes missed. With
+// testConfig a reminder fired at firstDue nags at +5, +10 and +15 minutes and
+// becomes missed at +20.
+
+const NAG_MINUTES = testConfig.nagRepeatMinutes;
+const TICK_BEFORE = SCHEDULER_TICK_MS;
+
+function justBefore(time: Date): Date {
+  return new Date(time.getTime() - TICK_BEFORE);
+}
+
+// Ticks at firstDue + each of the minutes, in order.
+async function tickMinutes(
+  app: TestApp,
+  minutes: readonly number[],
+): Promise<void> {
+  for (const minute of minutes) {
+    await tickAt(app, minutesAfter(firstDue, minute));
+  }
+  await settle();
+}
+
+async function storedOpen(app: TestApp, id: string): Promise<Reminder> {
+  await app.repository.settled();
+  return storedReminder(app, id);
+}
+
+describe('when a nag is due (GH-8 AC 1, FR-12, FR-28)', () => {
+  test('no nag before nagRepeatMinutes after firedAt', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    await tickAt(app, justBefore(minutesAfter(firstDue, NAG_MINUTES)));
+    await settle();
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(0);
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.nagPlays).toBe(0);
+  });
+
+  test('the first nag comes nagRepeatMinutes after firedAt', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(stored.nagCount).toBe(1);
+  });
+
+  test('later nags come nagRepeatMinutes after the last nag, up to maxNags', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    await tickMinutes(app, [5, 9.75]);
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(1);
+    await tickMinutes(app, [10]);
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(2);
+    await tickMinutes(app, [14.75]);
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(2);
+    await tickMinutes(app, [15]);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(stored.nagCount).toBe(3);
+    expect(app.sound.nagPlays).toBe(3);
+  });
+
+  test('a nag found late by a tick counts the next one from its own time, not from the due time', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    await tickMinutes(app, [7]);
+    await tickMinutes(app, [11.75]);
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(1);
+    await tickMinutes(app, [12]);
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(2);
+  });
+
+  test('a tick on which several nags would have been due nags once', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    await tickMinutes(app, [14]);
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(1);
+    expect(app.sound.nagPlays).toBe(1);
+  });
+
+  test('follows nagRepeatMinutes from the config', async () => {
+    const app = await open({ config: { ...testConfig, nagRepeatMinutes: 12 } });
+    const fired = await fireFirst(app);
+
+    await tickMinutes(app, [5, 11.75]);
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(0);
+    await tickMinutes(app, [12]);
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(1);
+  });
+
+  test('a nagRepeatMinutes change while it is open does not move its nags', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    app.setConfig({ ...testConfig, nagRepeatMinutes: 30 });
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(1);
+  });
+
+  test('a maxNags change while it is open does not change how often it nags', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    app.setConfig({ ...testConfig, maxNags: 1 });
+
+    await tickMinutes(app, [5, 10, 15]);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(stored.nagCount).toBe(3);
+  });
+
+  test('the next reminder nags with the changed values', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    app.setConfig({ ...testConfig, nagRepeatMinutes: 30 });
+    await app.reminders.skip(fired.id);
+    const next = minutesAfter(firstDue, 60);
+    await tickAt(app, next);
+    const second = await openReminder(app);
+
+    await tickAt(app, minutesAfter(next, NAG_MINUTES));
+    expect((await storedOpen(app, second.id)).nagCount).toBe(0);
+    await tickAt(app, minutesAfter(next, 30));
+
+    expect((await storedOpen(app, second.id)).nagCount).toBe(1);
+  });
+
+  test('after a snooze re-fire the first nag counts from the re-fire, not from fireTime (FR-28 example)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    app.clock.set(minutesAfter(firstDue, 2));
+    await app.reminders.snooze(fired.id);
+    const refire = minutesAfter(firstDue, 12);
+    await tickAt(app, refire);
+
+    await tickAt(app, justBefore(minutesAfter(refire, NAG_MINUTES)));
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(0);
+    await tickAt(app, minutesAfter(refire, NAG_MINUTES));
+
+    const stored = await storedOpen(app, fired.id);
+    expect(instant(stored.fireTime)).toBe(firstDue.getTime());
+    expect(stored.nagCount).toBe(1);
+  });
+});
+
+describe('a nag (GH-8 AC 2, FR-12, SPEC §5, SR-13)', () => {
+  test('closes the open notification and shows a new one with the texts of the first fire', async () => {
+    const app = await open();
+    await fireFirst(app);
+    const first = app.notifier.last();
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(first.closed).toBe(true);
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().open).toBe(true);
+    expect(app.notifier.last().notice).toEqual(first.notice);
+  });
+
+  test('plays the nag sound once, not the reminder sound', async () => {
+    const app = await open();
+    await fireFirst(app);
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(app.sound.nagPlays).toBe(1);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('keeps the snoozeMinutes the reminder fired with, not a changed config (FR-28)', async () => {
+    const app = await open();
+    await fireFirst(app);
+    app.setConfig({ ...testConfig, snoozeMinutes: 25 });
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().notice.snoozeMinutes).toBe(10);
+  });
+
+  test('without a usable suggestion shows no Done: the exercise was archived since the fire (A23)', async () => {
+    const app = await open();
+    await fireFirst(app);
+    await changeExercise(app, (exercises) =>
+      exercises.map((stored) =>
+        stored.id === pushUps.id ? { ...stored, active: false } : stored,
+      ),
+    );
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(app.notifier.last().notice).toEqual({
+      suggestion: undefined,
+      snoozeMinutes: 10,
+    });
+  });
+
+  test('a reminder without a suggestion nags without one', async () => {
+    const app = await open({ data: dataFile() });
+    await fireFirst(app);
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().notice).toEqual({
+      suggestion: undefined,
+      snoozeMinutes: 10,
+    });
+  });
+
+  test('increments nagCount by 1 in one storage write and changes nothing else', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    const before = await storedOpen(app, fired.id);
+    const update = vi.spyOn(app.repository, 'update');
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(await storedOpen(app, fired.id)).toEqual({
+      ...before,
+      nagCount: 1,
+    });
+  });
+
+  test('at most one notification is open at any time across the nags', async () => {
+    const app = await open();
+    const openCounts: number[] = [];
+    await fireFirst(app);
+    openCounts.push(app.notifier.open().length);
+
+    for (const minute of [5, 10, 15]) {
+      await tickMinutes(app, [minute]);
+      openCounts.push(app.notifier.open().length);
+    }
+
+    expect(openCounts).toEqual([1, 1, 1, 1]);
+    expect(app.notifier.shown).toHaveLength(4);
+  });
+
+  test('closes the old notification before it shows the new one', async () => {
+    const app = await open();
+    await fireFirst(app);
+
+    await tickMinutes(app, [5, 10, 15]);
+
+    expect(app.notifier.openAtShow).toEqual([0, 0, 0, 0]);
+  });
+
+  test('an action chosen on the nag notification acts on the reminder', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await tickMinutes(app, [NAG_MINUTES]);
+    expect(app.notifier.shown).toHaveLength(2);
+
+    app.notifier.last().finish('skip');
+    await outcomeHandled(app);
+
+    expect((await storedReminder(app, fired.id)).status).toBe('skipped');
+  });
+
+  test('an action from the notification a nag replaced changes nothing', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    const replaced = app.notifier.last();
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    replaced.finish('done');
+    await outcomeHandled(app);
+
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+    expect((await app.stored()).entries).toEqual([]);
+  });
+});
+
+describe('a notification gone without a resolution is shown again by the next nag (GH-8 AC 3)', () => {
+  test('after a dismissal', async () => {
+    const app = await open();
+    await fireFirst(app);
+    app.notifier.last().finish();
+    await outcomeHandled(app);
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().open).toBe(true);
+    expect(app.sound.nagPlays).toBe(1);
+  });
+
+  test('after a Done from the notification that failed, without the Done button (A23)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await changeExercise(app, (exercises) =>
+      exercises.map((stored) =>
+        stored.id === pushUps.id ? { ...stored, active: false } : stored,
+      ),
+    );
+    app.notifier.last().finish('done');
+    await outcomeHandled(app);
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().open).toBe(true);
+    expect(app.notifier.last().notice.suggestion).toBeUndefined();
+  });
+
+  test('after a body click with no tab connected', async () => {
+    const app = await open();
+    await fireFirst(app);
+    app.notifier.last().finish('default');
+    await outcomeHandled(app);
+    expect(app.notifier.noTabHints).toBe(1);
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().open).toBe(true);
+  });
+
+  test('after a notification that never reached the screen', async () => {
+    const app = await open();
+    await fireFirst(app);
+    app.notifier.last().failToShow();
+    await outcomeHandled(app);
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.sound.nagPlays).toBe(1);
+  });
+});
+
+describe('after the last nag the reminder becomes missed (GH-8 AC 4, FR-12, FR-2)', () => {
+  const missedTime = minutesAfter(firstDue, 4 * NAG_MINUTES);
+
+  async function nagToTheEnd(app: TestApp): Promise<Reminder> {
+    const fired = await fireFirst(app);
+    await tickMinutes(app, [5, 10, 15]);
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(3);
+    return fired;
+  }
+
+  test('stays pending until nagRepeatMinutes after the last nag', async () => {
+    const app = await open();
+    const fired = await nagToTheEnd(app);
+
+    await tickAt(app, justBefore(missedTime));
+
+    expect((await storedOpen(app, fired.id)).status).toBe('pending');
+  });
+
+  test('becomes missed with missedAt now, keeping its other fields', async () => {
+    const app = await open();
+    const fired = await nagToTheEnd(app);
+    const before = await storedOpen(app, fired.id);
+
+    await tickAt(app, missedTime);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('missed');
+    expect(instant(stored.missedAt)).toBe(missedTime.getTime());
+    expect({ ...stored, missedAt: undefined }).toEqual({
+      ...before,
+      status: 'missed',
+    });
+  });
+
+  test('closes its notification, shows none and plays no sound', async () => {
+    const app = await open();
+    await nagToTheEnd(app);
+
+    await tickAt(app, missedTime);
+    await settle();
+
+    expect(app.notifier.open()).toEqual([]);
+    expect(app.notifier.last().closed).toBe(true);
+    expect(app.notifier.shown).toHaveLength(4);
+    expect(app.sound.nagPlays).toBe(3);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('a missed found late by a tick has missedAt the tick time', async () => {
+    const app = await open();
+    const fired = await nagToTheEnd(app);
+    const late = minutesAfter(firstDue, 27);
+
+    await tickAt(app, late);
+
+    expect(instant((await storedOpen(app, fired.id)).missedAt)).toBe(
+      late.getTime(),
+    );
+  });
+
+  test('the next reminder is due missedAt + intervalMinutes', async () => {
+    const app = await open();
+    await nagToTheEnd(app);
+    await tickAt(app, missedTime);
+
+    const state = await app.state();
+    expect(state.openReminder).toBeNull();
+    expect(instant(state.nextDueAt ?? undefined)).toBe(
+      minutesAfter(missedTime, 60).getTime(),
+    );
+
+    await tickAt(app, justBefore(minutesAfter(missedTime, 60)));
+    expect((await app.stored()).reminders).toHaveLength(1);
+    await tickAt(app, minutesAfter(missedTime, 60));
+    expect((await app.stored()).reminders).toHaveLength(2);
+  });
+
+  test('with maxNags 0 it becomes missed nagRepeatMinutes after firedAt, without a nag', async () => {
+    const app = await open({ config: { ...testConfig, maxNags: 0 } });
+    const fired = await fireFirst(app);
+
+    await tickAt(app, justBefore(minutesAfter(firstDue, NAG_MINUTES)));
+    expect((await storedOpen(app, fired.id)).status).toBe('pending');
+    await tickAt(app, minutesAfter(firstDue, NAG_MINUTES));
+    await settle();
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('missed');
+    expect(stored.nagCount).toBe(0);
+    expect(instant(stored.missedAt)).toBe(
+      minutesAfter(firstDue, NAG_MINUTES).getTime(),
+    );
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.notifier.open()).toEqual([]);
+    expect(app.sound.nagPlays).toBe(0);
+  });
+
+  test('a missed reminder takes no further step on later ticks', async () => {
+    const app = await open();
+    const fired = await nagToTheEnd(app);
+    await tickAt(app, missedTime);
+    const missedReminder = await storedOpen(app, fired.id);
+
+    await tickAt(app, minutesAfter(missedTime, 5));
+    await tickAt(app, minutesAfter(missedTime, 30));
+    await settle();
+
+    expect(await storedOpen(app, fired.id)).toEqual(missedReminder);
+    expect(app.notifier.shown).toHaveLength(4);
+  });
+});
+
+describe('only pending reminders nag (GH-8 AC 5, FR-28)', () => {
+  test('a snoozed reminder neither nags nor becomes missed while snoozed', async () => {
+    const app = await open({ config: { ...testConfig, snoozeMinutes: 60 } });
+    const fired = await fireFirst(app);
+    app.clock.set(minutesAfter(firstDue, 1));
+    await app.reminders.snooze(fired.id);
+
+    await tickMinutes(app, [6, 11, 16, 21, 30, 45, 60.75]);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('snoozed');
+    expect(stored.nagCount).toBe(0);
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.nagPlays).toBe(0);
+  });
+
+  test('a deferred reminder neither nags nor becomes missed', async () => {
+    const deferred = reminder({
+      scheduledFor: '2026-11-19T07:30:00.000Z',
+      fireTime: '2026-11-19T07:30:00.000Z',
+      firedAt: '2026-11-19T07:30:00.000Z',
+      status: 'deferred',
+      deferredBecause: 'meeting',
+    });
+    const app = await open({
+      data: dataFile({ exercises: [pushUps], reminders: [deferred] }),
+    });
+
+    for (const minute of [5, 10, 15, 20, 25, 40]) {
+      await tickAt(app, minutesAfter(sessionStart, minute));
+    }
+    await settle();
+
+    expect(await storedOpen(app, deferred.id)).toEqual(deferred);
+    expect(app.notifier.shown).toEqual([]);
+    expect(app.sound.nagPlays).toBe(0);
+  });
+
+  test('a snooze re-fire resets nagCount to 0 and nags from the re-fire', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await tickMinutes(app, [5, 10]);
+    app.clock.set(minutesAfter(firstDue, 11));
+    await app.reminders.snooze(fired.id);
+    const refire = minutesAfter(firstDue, 21);
+    await tickAt(app, refire);
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(0);
+
+    for (const minute of [5, 10, 15]) {
+      await tickAt(app, minutesAfter(refire, minute));
+    }
+    expect((await storedOpen(app, fired.id)).status).toBe('pending');
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(3);
+    await tickAt(app, minutesAfter(refire, 20));
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('missed');
+    expect(instant(stored.missedAt)).toBe(minutesAfter(refire, 20).getTime());
+  });
+});
+
+describe('nags and a pause (GH-8 AC 6, FR-4)', () => {
+  test('while paused a pending reminder neither nags nor becomes missed', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    app.clock.set(minutesAfter(firstDue, 1));
+    await pauseFor(app, 60);
+
+    await tickMinutes(app, [5, 10, 15, 20, 25, 40, 60.75]);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(stored.nagCount).toBe(0);
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.nagPlays).toBe(0);
+  });
+
+  test('a pause after nags keeps the reminder pending past its missed time', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await tickMinutes(app, [5, 10, 15]);
+    app.clock.set(minutesAfter(firstDue, 16));
+    await pauseFor(app, 30);
+
+    await tickMinutes(app, [20, 30, 45.75]);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(stored.nagCount).toBe(3);
+  });
+
+  test('after a manual resume the nags count from the re-fire, with nagCount reset', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await tickMinutes(app, [5, 10]);
+    app.clock.set(minutesAfter(firstDue, 11));
+    await pauseFor(app, 60);
+    const resumedAt = minutesAfter(firstDue, 30);
+    app.clock.set(resumedAt);
+    await resume(app);
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(0);
+
+    await tickAt(app, justBefore(minutesAfter(resumedAt, NAG_MINUTES)));
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(0);
+    await tickAt(app, minutesAfter(resumedAt, NAG_MINUTES));
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(1);
+  });
+
+  test('after the resume at until the nags count from the re-fire', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    app.clock.set(minutesAfter(firstDue, 1));
+    await pauseFor(app, 30);
+    const until = minutesAfter(firstDue, 31);
+    await tickAt(app, until);
+
+    await tickAt(app, justBefore(minutesAfter(until, NAG_MINUTES)));
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(0);
+    await tickAt(app, minutesAfter(until, NAG_MINUTES));
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(1);
+  });
+});
+
+describe('nags after a short sleep (GH-8 AC 7, FR-5, SPEC §4.1 timing)', () => {
+  async function sleepUntil(app: TestApp, wakeAt: Date): Promise<void> {
+    const slept = wakeAt.getTime() - app.clock.now().getTime();
+    app.clock.set(wakeAt);
+    await app.reminders.wake(slept);
+    await settle();
+  }
+
+  test('a sleep across several nag times nags once on wake', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    await sleepUntil(app, minutesAfter(firstDue, 30));
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(stored.nagCount).toBe(1);
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.sound.nagPlays).toBe(1);
+  });
+
+  test('a sleep across the missed time of a reminder with nags left nags instead', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await tickMinutes(app, [5, 10]);
+
+    await sleepUntil(app, minutesAfter(firstDue, 40));
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(stored.nagCount).toBe(3);
+  });
+
+  test('later steps count from the time of the wake step', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    const wakeAt = minutesAfter(firstDue, 30);
+    await sleepUntil(app, wakeAt);
+
+    await tickAt(app, justBefore(minutesAfter(wakeAt, NAG_MINUTES)));
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(1);
+    await tickAt(app, minutesAfter(wakeAt, NAG_MINUTES));
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(2);
+  });
+
+  test('a reminder that nagged maxNags times becomes missed on wake, missedAt the wake time', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await tickMinutes(app, [5, 10, 15]);
+    const wakeAt = minutesAfter(firstDue, 50);
+
+    await sleepUntil(app, wakeAt);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('missed');
+    expect(instant(stored.missedAt)).toBe(wakeAt.getTime());
+    expect(instant((await app.state()).nextDueAt ?? undefined)).toBe(
+      minutesAfter(wakeAt, 60).getTime(),
+    );
+  });
+
+  test('a sleep whose wake comes before the next nag time takes no step', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    await sleepUntil(app, minutesAfter(firstDue, 4));
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(0);
+    expect(app.notifier.shown).toHaveLength(1);
+  });
+});
+
+describe('events of nags and missed (GH-8 AC 8, SPEC §7)', () => {
+  const streams: EventStream[] = [];
+
+  afterEach(async () => {
+    for (const stream of streams.splice(0)) await stream.close();
+  });
+
+  async function tab(app: TestApp): Promise<EventStream> {
+    const stream = await connectTab(app);
+    streams.push(stream);
+    return stream;
+  }
+
+  test('a nag sends state with the nagged open reminder and changed: reminders', async () => {
+    const app = await open();
+    await fireFirst(app);
+    const stream = await tab(app);
+
+    await tickMinutes(app, [NAG_MINUTES]);
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toEqual(['reminders']);
+    const sent = stateEvents(events);
+    expect(sent.at(-1)).toEqual(await app.state());
+    expect(sent.at(-1)?.openReminder?.nagCount).toBe(1);
+  });
+
+  test('marking missed sends state without the open reminder and changed: reminders', async () => {
+    const app = await open();
+    await fireFirst(app);
+    await tickMinutes(app, [5, 10, 15]);
+    const stream = await tab(app);
+
+    await tickMinutes(app, [20]);
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toEqual(['reminders']);
+    const sent = stateEvents(events);
+    expect(sent.at(-1)).toEqual(await app.state());
+    expect(sent.at(-1)?.openReminder).toBeNull();
+    expect(instant(sent.at(-1)?.nextDueAt ?? undefined)).toBe(
+      minutesAfter(firstDue, 80).getTime(),
+    );
+  });
+
+  test('a tick before a nag is due sends nothing', async () => {
+    const app = await open();
+    await fireFirst(app);
+    const stream = await tab(app);
+
+    await tickAt(app, justBefore(minutesAfter(firstDue, NAG_MINUTES)));
+    await settle();
+
+    expect(await stream.eventsSoFar()).toEqual([]);
+  });
+});
+
+describe('a nag or missed write that fails (GH-8 AC 9, SPEC §3.5)', () => {
+  test.skipIf(process.getuid?.() === 0)(
+    'a failed nag leaves the reminder unchanged, shows nothing and plays nothing',
+    async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await app.makeReadOnly();
+
+      await expect(
+        tickAt(app, minutesAfter(firstDue, NAG_MINUTES)),
+      ).resolves.toBeUndefined();
+      await settle();
+
+      const state = await app.state();
+      expect(state.openReminder?.status).toBe('pending');
+      expect(state.openReminder?.nagCount).toBe(0);
+      expect(state.warnings.map(({ code }) => code)).toEqual([
+        'storage_write_failed',
+      ]);
+      expect((await storedReminder(app, fired.id)).nagCount).toBe(0);
+      expect(app.notifier.shown).toHaveLength(1);
+      expect(app.sound.nagPlays).toBe(0);
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    'a failed nag is logged with the reminder id and no exercise data (SR-19)',
+    async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await app.makeReadOnly();
+      const linesBefore = app.logger.lines.length;
+
+      await tickAt(app, minutesAfter(firstDue, NAG_MINUTES));
+      await settle();
+
+      const logged = app.logger.lines.slice(linesBefore);
+      expect(logged.some(({ message }) => message.includes(fired.id))).toBe(
+        true,
+      );
+      expect(
+        logged.filter(({ message }) =>
+          /Push-ups|starting amount/.test(message),
+        ),
+      ).toEqual([]);
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    'a failed nag is retried on a later tick once the write succeeds',
+    async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await app.makeReadOnly();
+      await tickMinutes(app, [NAG_MINUTES]);
+      await app.makeWritable();
+
+      await tickAt(app, minutesAfter(firstDue, NAG_MINUTES + 0.25));
+      await settle();
+
+      expect((await storedReminder(app, fired.id)).nagCount).toBe(1);
+      expect(app.notifier.shown).toHaveLength(2);
+      expect(app.notifier.last().open).toBe(true);
+      expect(app.sound.nagPlays).toBe(1);
+      expect((await app.state()).warnings).toEqual([]);
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    'a failed missed write leaves the reminder pending with no next due time',
+    async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await tickMinutes(app, [5, 10, 15]);
+      await app.makeReadOnly();
+
+      await tickMinutes(app, [20]);
+
+      const state = await app.state();
+      expect(state.openReminder?.status).toBe('pending');
+      expect(state.openReminder?.nagCount).toBe(3);
+      expect(state.nextDueAt).toBeNull();
+      expect((await storedReminder(app, fired.id)).status).toBe('pending');
+      expect(app.sound.nagPlays).toBe(3);
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    'a failed missed write is retried on a later tick, with missedAt the time it succeeds',
+    async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await tickMinutes(app, [5, 10, 15]);
+      await app.makeReadOnly();
+      await tickMinutes(app, [20]);
+      await app.makeWritable();
+      const retry = minutesAfter(firstDue, 20.25);
+
+      await tickAt(app, retry);
+      await settle();
+
+      const stored = await storedReminder(app, fired.id);
+      expect(stored.status).toBe('missed');
+      expect(instant(stored.missedAt)).toBe(retry.getTime());
+      expect(app.notifier.open()).toEqual([]);
+      expect(app.sound.nagPlays).toBe(3);
+    },
+  );
+});
+
+describe('log lines of nags and missed (GH-8 AC 10, SR-19)', () => {
+  function linesAbout(app: TestApp, from: number, id: string) {
+    return app.logger.lines
+      .slice(from)
+      .filter(({ message }) => message.includes(id));
+  }
+
+  test('each nag logs one info line with the reminder id and the nag number', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    for (const nag of [1, 2, 3]) {
+      const from = app.logger.lines.length;
+      await tickMinutes(app, [nag * NAG_MINUTES]);
+      const logged = app.logger.lines.slice(from);
+      expect(
+        logged.map(({ level }) => level),
+        `nag ${String(nag)}`,
+      ).toEqual(['info']);
+      expect(logged[0]?.message).toContain(fired.id);
+      expect(logged[0]?.message).toContain(`nag ${String(nag)}`);
+    }
+  });
+
+  test('a missed reminder logs one info line with its id', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await tickMinutes(app, [5, 10, 15]);
+    const from = app.logger.lines.length;
+
+    await tickMinutes(app, [20]);
+
+    const logged = app.logger.lines.slice(from);
+    expect(logged.map(({ level }) => level)).toEqual(['info']);
+    expect(logged[0]?.message).toContain(fired.id);
+    expect(logged[0]?.message).toContain('missed');
+  });
+
+  test('nag and missed lines hold no exercise name, amount or suggestion reason', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    const from = app.logger.lines.length;
+
+    await tickMinutes(app, [5, 10, 15, 20]);
+
+    const logged = linesAbout(app, from, fired.id);
+    expect(logged).toHaveLength(4);
+    for (const { message } of logged) {
+      expect(message).not.toContain('Push-ups');
+      expect(message).not.toContain('starting amount');
+    }
   });
 });

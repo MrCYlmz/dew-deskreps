@@ -62,9 +62,12 @@ export class FakeNotification implements OpenNotification {
 
 export class FakeNotifier implements Notifier {
   readonly shown: FakeNotification[] = [];
+  // How many were open as each one was shown (SR-13).
+  readonly openAtShow: number[] = [];
   noTabHints = 0;
 
   showReminder(notice: ReminderNotice): FakeNotification {
+    this.openAtShow.push(this.open().length);
     const notification = new FakeNotification(notice);
     this.shown.push(notification);
     return notification;
@@ -86,10 +89,17 @@ export class FakeNotifier implements Notifier {
 }
 
 export class FakeSoundPlayer implements SoundPlayer {
+  // Reminder sounds only; nag sounds are counted apart (SPEC §5).
   plays = 0;
+  nagPlays = 0;
 
   playReminder(): Promise<void> {
     this.plays++;
+    return Promise.resolve();
+  }
+
+  playNag(): Promise<void> {
+    this.nagPlays++;
     return Promise.resolve();
   }
 }
