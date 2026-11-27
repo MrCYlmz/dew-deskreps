@@ -1,4 +1,4 @@
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 import { afterEach, describe, expect, test } from 'vitest';
@@ -417,5 +417,109 @@ describe('a configured sound.nagFile (GH-8 AC 2, SR-12, A45)', () => {
       nagFile,
     ]);
     expect(sound.warnings()).toEqual([]);
+  });
+});
+
+// GH-8 decisions.md (team lead): one sound_file_unusable for both files; it
+// stays while either file found unusable has not played since, and clears
+// once each file that raised it has played.
+describe('sound_file_unusable with sound.file and sound.nagFile (GH-8)', () => {
+  async function twoMissingFiles() {
+    const dir = await folder();
+    const file = join(dir, 'reminder-later.oga');
+    const nagFile = join(dir, 'nag-later.oga');
+    const setup = setUp({ config: withSound({ file, nagFile }) });
+    await setup.sound.playReminder();
+    await setup.sound.playNag();
+    return { ...setup, file, nagFile };
+  }
+
+  test('both files unusable raise one warning', async () => {
+    const { sound, warningChanges } = await twoMissingFiles();
+
+    expect(sound.warnings()).toEqual(['sound_file_unusable']);
+    expect(warningChanges()).toBe(1);
+  });
+
+  test('stays when sound.file plays again while sound.nagFile has not played since', async () => {
+    const { programs, sound, file, warningChanges } = await twoMissingFiles();
+
+    await writeFile(file, 'OggS', { mode: 0o600 });
+    await sound.playReminder();
+
+    expect(programs.started.at(-1)?.args.at(-1)).toBe(file);
+    expect(sound.warnings()).toEqual(['sound_file_unusable']);
+    expect(warningChanges()).toBe(1);
+  });
+
+  test('stays when sound.nagFile plays again while sound.file has not played since', async () => {
+    const { programs, sound, nagFile, warningChanges } =
+      await twoMissingFiles();
+
+    await writeFile(nagFile, 'OggS', { mode: 0o600 });
+    await sound.playNag();
+
+    expect(programs.started.at(-1)?.args.at(-1)).toBe(nagFile);
+    expect(sound.warnings()).toEqual(['sound_file_unusable']);
+    expect(warningChanges()).toBe(1);
+  });
+
+  test('clears once each file has played, sound.file first', async () => {
+    const { sound, file, nagFile, warningChanges } = await twoMissingFiles();
+
+    await writeFile(file, 'OggS', { mode: 0o600 });
+    await sound.playReminder();
+    await writeFile(nagFile, 'OggS', { mode: 0o600 });
+    await sound.playNag();
+
+    expect(sound.warnings()).toEqual([]);
+    expect(warningChanges()).toBe(2);
+  });
+
+  test('clears once each file has played, sound.nagFile first', async () => {
+    const { sound, file, nagFile, warningChanges } = await twoMissingFiles();
+
+    await writeFile(nagFile, 'OggS', { mode: 0o600 });
+    await sound.playNag();
+    await writeFile(file, 'OggS', { mode: 0o600 });
+    await sound.playReminder();
+
+    expect(sound.warnings()).toEqual([]);
+    expect(warningChanges()).toBe(2);
+  });
+
+  test('an unusable sound.nagFile keeps the warning while a usable sound.file plays', async () => {
+    const file = await soundFile();
+    const nagFile = join(await folder(), 'gone.oga');
+    const { sound } = setUp({ config: withSound({ file, nagFile }) });
+
+    await sound.playNag();
+    await sound.playReminder();
+
+    expect(sound.warnings()).toEqual(['sound_file_unusable']);
+  });
+
+  test('an unusable sound.file keeps the warning while a usable sound.nagFile plays', async () => {
+    const file = join(await folder(), 'gone.oga');
+    const nagFile = await soundFile('nag.oga');
+    const { sound } = setUp({ config: withSound({ file, nagFile }) });
+
+    await sound.playReminder();
+    await sound.playNag();
+
+    expect(sound.warnings()).toEqual(['sound_file_unusable']);
+  });
+
+  test('a file that becomes unusable again after playing raises the warning again', async () => {
+    const { sound, file, nagFile } = await twoMissingFiles();
+    await writeFile(file, 'OggS', { mode: 0o600 });
+    await sound.playReminder();
+    await writeFile(nagFile, 'OggS', { mode: 0o600 });
+    await sound.playNag();
+
+    await rm(nagFile);
+    await sound.playNag();
+
+    expect(sound.warnings()).toEqual(['sound_file_unusable']);
   });
 });
