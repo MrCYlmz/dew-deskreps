@@ -304,6 +304,67 @@ describe('Today view live updates (AC 3)', () => {
   );
 });
 
+describe('Today view after the event stream reconnects (AC 3)', () => {
+  it('refetches today’s missed reminders, the exercises and the config, and shows what they say now', async () => {
+    const daemon = fakeDaemon({
+      state: stateWith({ openReminder: reminderWith({}), nextDueAt: null }),
+      missed: [],
+    });
+    await renderToday(daemon);
+
+    daemon.missed = [missedReminderWith({})];
+    daemon.exercises = [exerciseWith({ active: false })];
+    daemon.config = configWith({ snoozeMinutes: 5 });
+    await daemon.reconnectStream();
+
+    expect(
+      await screen.findByRole('button', { name: 'Snooze 5 min' }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole('button', { name: 'Skip, 10:32 reminder' }),
+    ).toBeInTheDocument();
+    expect(await screen.findAllByText('No exercise to suggest.')).toHaveLength(
+      2,
+    );
+    expect(
+      screen.queryByText('No missed reminders today.'),
+    ).not.toBeInTheDocument();
+    expect(daemon.api.getMissedReminders).toHaveBeenCalledTimes(2);
+    expect(daemon.api.getMissedReminders).toHaveBeenLastCalledWith(TODAY);
+    expect(daemon.api.getExercises).toHaveBeenCalledTimes(2);
+    expect(daemon.api.getConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it('refetches again on every later reconnect', async () => {
+    const daemon = fakeDaemon();
+    await renderToday(daemon);
+
+    await daemon.reconnectStream();
+    await daemon.reconnectStream();
+
+    await waitFor(() => {
+      expect(daemon.api.getMissedReminders).toHaveBeenCalledTimes(3);
+    });
+    expect(daemon.api.getExercises).toHaveBeenCalledTimes(3);
+    expect(daemon.api.getConfig).toHaveBeenCalledTimes(3);
+  });
+
+  it('shows no message for a reconnect', async () => {
+    const daemon = fakeDaemon();
+    await renderToday(daemon);
+
+    await daemon.reconnectStream();
+    await waitFor(() => {
+      expect(daemon.api.getConfig).toHaveBeenCalledTimes(2);
+    });
+
+    expect(alertTexts()).toEqual([]);
+    expect(
+      screen.getByRole('heading', { name: 'Next reminder at 10:45' }),
+    ).toBeInTheDocument();
+  });
+});
+
 describe('Today view day change (AC 4)', () => {
   it('refetches the missed reminders for the new local date when a state arrives after midnight', async () => {
     vi.setSystemTime(localMoment(23, 59));

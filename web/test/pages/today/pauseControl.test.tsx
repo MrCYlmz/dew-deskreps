@@ -452,3 +452,132 @@ describe('Pause control follows the state (AC 15)', () => {
     expect(await findAlertWithText(text, pauseSection())).toBeInTheDocument();
   });
 });
+
+describe('Pause control after a successful action (AC 15, review M2)', () => {
+  it('refetches the state after a pause, so the pause shows with the stream closed for good', async () => {
+    const user = userEvent.setup();
+    const daemon = notPaused();
+    await renderToday(daemon);
+    await daemon.closeStream();
+    daemon.changeOnWrite(() => {
+      daemon.state = stateWith({
+        nextDueAt: null,
+        pause: { until: isoFromLocalTime(12, 30) },
+      });
+    });
+
+    await user.click(pauseButton('Pause 15 min'));
+
+    expect(
+      await within(pauseSection()).findByText(
+        byWholeText('Paused until 12:30'),
+      ),
+    ).toBeInTheDocument();
+    expect(pauseButton('Resume')).toBeInTheDocument();
+    expect(daemon.api.getState).toHaveBeenCalledTimes(2);
+  });
+
+  it('refetches the state after a resume, so the next reminder shows with the stream closed for good', async () => {
+    const user = userEvent.setup();
+    const daemon = pausedUntil(isoFromLocalTime(12, 30));
+    await renderToday(daemon);
+    await daemon.closeStream();
+    daemon.changeOnWrite(() => {
+      daemon.state = stateWith({ nextDueAt: isoFromLocalTime(11, 5) });
+    });
+
+    await user.click(pauseButton('Resume'));
+
+    expect(
+      await screen.findByRole('heading', {
+        level: 2,
+        name: 'Next reminder at 11:05',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Resume' }),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe('Pause inputs while the pause changes (review m1, m2)', () => {
+  it('keeps typed Minutes and Until values, and the Until hint, when another client’s pause starts and ends', async () => {
+    const user = userEvent.setup();
+    const daemon = notPaused();
+    await renderToday(daemon);
+
+    await user.type(minutesField(), '45');
+    await user.type(untilField(), '12:30');
+    await daemon.sendState(
+      stateWith({ nextDueAt: null, pause: { until: isoFromLocalTime(11, 0) } }),
+    );
+
+    expect(minutesField()).toHaveValue(45);
+    expect(untilField()).toHaveValue('12:30');
+    expect(untilField()).toHaveAccessibleDescription(
+      expect.stringContaining('Pauses until 12:30 today.') as string,
+    );
+
+    await daemon.sendState(stateWith({ nextDueAt: isoFromLocalTime(11, 5) }));
+
+    expect(minutesField()).toHaveValue(45);
+    expect(untilField()).toHaveValue('12:30');
+    expect(untilField()).toHaveAccessibleDescription(
+      expect.stringContaining('Pauses until 12:30 today.') as string,
+    );
+  });
+
+  it('leaves focus in Minutes while the user types and another client’s pause starts', async () => {
+    const user = userEvent.setup();
+    const daemon = notPaused();
+    await renderToday(daemon);
+
+    await user.type(minutesField(), '4');
+    await daemon.sendState(
+      stateWith({ nextDueAt: null, pause: { until: isoFromLocalTime(11, 0) } }),
+    );
+    await user.keyboard('5');
+
+    expect(minutesField()).toHaveFocus();
+    expect(minutesField()).toHaveValue(45);
+  });
+
+  it('leaves focus in Minutes when another client changes the pause end', async () => {
+    const user = userEvent.setup();
+    const daemon = pausedUntil(isoFromLocalTime(12, 30));
+    await renderToday(daemon);
+
+    await user.type(minutesField(), '4');
+    await daemon.sendState(
+      stateWith({ nextDueAt: null, pause: { until: isoFromLocalTime(13, 0) } }),
+    );
+
+    expect(
+      within(pauseSection()).getByText(byWholeText('Paused until 13:00')),
+    ).toBeInTheDocument();
+    expect(minutesField()).toHaveFocus();
+  });
+
+  it('leaves focus in Minutes when the pause end loses "tomorrow" at local midnight', async () => {
+    vi.setSystemTime(localMoment(23, 58));
+    const user = userEvent.setup();
+    const daemon = pausedUntil(isoTomorrowAt(8, 0));
+    await renderToday(daemon);
+    expect(
+      within(pauseSection()).getByText(
+        byWholeText('Paused until 08:00 tomorrow'),
+      ),
+    ).toBeInTheDocument();
+
+    await user.type(minutesField(), '4');
+    vi.setSystemTime(new Date(2026, 10, 20, 0, 1));
+    await daemon.sendState(
+      stateWith({ nextDueAt: null, pause: { until: isoTomorrowAt(8, 0) } }),
+    );
+
+    expect(
+      within(pauseSection()).getByText(byWholeText('Paused until 08:00')),
+    ).toBeInTheDocument();
+    expect(minutesField()).toHaveFocus();
+  });
+});

@@ -555,6 +555,79 @@ describe('Reminder card while an action is in flight (AC 9)', () => {
   });
 });
 
+describe('Reminder card after a successful action (AC 9, review M2)', () => {
+  it('refetches the state after Done, so the card follows it with the stream closed for good', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    await renderToday(daemon);
+    await daemon.closeStream();
+    daemon.changeOnWrite(() => {
+      daemon.state = stateWith({ nextDueAt: isoFromLocalTime(11, 5) });
+    });
+
+    await user.click(button('Done'));
+
+    expect(
+      await screen.findByRole('heading', {
+        level: 2,
+        name: 'Next reminder at 11:05',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'Time to move' }),
+    ).not.toBeInTheDocument();
+    expect(daemon.api.getState).toHaveBeenCalledTimes(2);
+  });
+
+  it('refetches the state after Snooze, so the card turns snoozed with the stream closed for good', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    await renderToday(daemon);
+    await daemon.closeStream();
+    daemon.changeOnWrite(() => {
+      daemon.state = stateWith({
+        openReminder: reminderWith({
+          status: 'snoozed',
+          snoozedUntil: isoFromLocalTime(10, 15),
+          snoozeCount: 1,
+        }),
+        nextDueAt: null,
+      });
+    });
+
+    await user.click(button('Snooze 10 min'));
+
+    expect(
+      await screen.findByRole('heading', {
+        level: 2,
+        name: 'Snoozed until 10:15',
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it('refetches the state after a skip, so the card goes with the stream closed for good', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    await renderToday(daemon);
+    await daemon.closeStream();
+    daemon.changeOnWrite(() => {
+      daemon.state = stateWith({ nextDueAt: isoFromLocalTime(11, 5) });
+    });
+
+    await user.click(button('Skip'));
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'busy' }),
+    );
+
+    expect(
+      await screen.findByRole('heading', {
+        level: 2,
+        name: 'Next reminder at 11:05',
+      }),
+    ).toBeInTheDocument();
+  });
+});
+
 describe('Reminder card announcements (AC 20)', () => {
   it('announces a Done with what was logged', async () => {
     const user = userEvent.setup();
@@ -817,6 +890,114 @@ describe('Reminder card errors (AC 10)', () => {
     });
     expect(alertTexts(card)).toEqual([]);
     expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
+  });
+
+  it('keeps an error shown when the Skip picker opens', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    daemon.api.done.mockRejectedValue(
+      daemonError('exercise_archived', 'The suggested exercise is archived'),
+    );
+    await renderToday(daemon);
+
+    await user.click(button('Done'));
+    const card = cardRegion('Time to move');
+    await findAlertWithText(
+      'Couldn’t log it. The suggested exercise is archived.',
+      card,
+    );
+    await user.click(button('Skip'));
+
+    expect(skipPicker()).toBeInTheDocument();
+    expect(alertTexts(card)).toEqual([
+      'Couldn’t log it. The suggested exercise is archived.',
+    ]);
+    expect(daemon.api.skip).not.toHaveBeenCalled();
+  });
+
+  it('clears an error when the free-text skip is sent', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    daemon.api.done.mockRejectedValue(
+      daemonError('exercise_archived', 'The suggested exercise is archived'),
+    );
+    daemon.api.skip.mockReturnValue(deferred<SkipResponse>().promise);
+    await renderToday(daemon);
+
+    await user.click(button('Done'));
+    const card = cardRegion('Time to move');
+    await findAlertWithText(
+      'Couldn’t log it. The suggested exercise is archived.',
+      card,
+    );
+    await user.click(button('Skip'));
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'Skip' }),
+    );
+
+    await waitFor(() => {
+      expect(daemon.api.skip).toHaveBeenCalledOnce();
+    });
+    expect(alertTexts(card)).toEqual([]);
+  });
+
+  it('closes the picker after a failed skip and shows the error by the card’s buttons', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    daemon.api.skip.mockRejectedValue(
+      daemonError('storage_error', 'The data file could not be written'),
+    );
+    await renderToday(daemon);
+
+    await user.click(button('Skip'));
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'tired' }),
+    );
+
+    const card = cardRegion('Time to move');
+    expect(
+      await findAlertWithText(
+        'Couldn’t skip. The data file could not be written.',
+        card,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('group', { name: 'Why skip? (optional)' }),
+    ).not.toBeInTheDocument();
+    expect(cardButtonNames(card)).toEqual(['Done', 'Snooze 10 min', 'Skip']);
+  });
+
+  it('keeps a failed skip’s error when the picker opens again, and clears it when the next action starts', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    daemon.api.skip.mockRejectedValue(
+      daemonError('storage_error', 'The data file could not be written'),
+    );
+    daemon.api.snooze.mockReturnValue(deferred<SnoozeResponse>().promise);
+    await renderToday(daemon);
+
+    await user.click(button('Skip'));
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'tired' }),
+    );
+    const card = cardRegion('Time to move');
+    await findAlertWithText(
+      'Couldn’t skip. The data file could not be written.',
+      card,
+    );
+    await user.click(button('Skip'));
+    expect(alertTexts(card)).toEqual([
+      'Couldn’t skip. The data file could not be written.',
+    ]);
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'Cancel' }),
+    );
+    await user.click(button('Snooze 10 min'));
+
+    await waitFor(() => {
+      expect(daemon.api.snooze).toHaveBeenCalledOnce();
+    });
+    expect(alertTexts(card)).toEqual([]);
   });
 });
 

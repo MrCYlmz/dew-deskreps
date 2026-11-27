@@ -8,6 +8,7 @@ function handlers() {
     onState: vi.fn<EventHandlers['onState']>(),
     onChanged: vi.fn<EventHandlers['onChanged']>(),
     onClosed: vi.fn<EventHandlers['onClosed']>(),
+    onReconnected: vi.fn<EventHandlers['onReconnected']>(),
   };
 }
 
@@ -123,6 +124,42 @@ describe('createApiClient().subscribe', () => {
     stream.fail(FakeEventSource.CONNECTING);
 
     expect(subscriber.onClosed).not.toHaveBeenCalled();
+  });
+
+  it('reports a reconnect when EventSource opens again after losing the stream (AC 3)', () => {
+    const subscriber = handlers();
+    createApiClient().subscribe(subscriber);
+    const stream = theStream();
+    stream.open();
+    stream.fail(FakeEventSource.CONNECTING);
+
+    stream.open();
+
+    expect(subscriber.onReconnected).toHaveBeenCalledOnce();
+    expect(subscriber.onClosed).not.toHaveBeenCalled();
+  });
+
+  it('reports each reconnect once', () => {
+    const subscriber = handlers();
+    createApiClient().subscribe(subscriber);
+    const stream = theStream();
+    stream.open();
+
+    stream.fail(FakeEventSource.CONNECTING);
+    stream.open();
+    stream.fail(FakeEventSource.CONNECTING);
+    stream.open();
+
+    expect(subscriber.onReconnected).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports no reconnect for the first open', () => {
+    const subscriber = handlers();
+    createApiClient().subscribe(subscriber);
+
+    theStream().open();
+
+    expect(subscriber.onReconnected).not.toHaveBeenCalled();
   });
 
   it('closes the EventSource when unsubscribed', () => {

@@ -29,6 +29,7 @@ import {
   MISSED_REMINDER_ID,
   OTHER_MISSED_REMINDER_ID,
   PLANK_ID,
+  TODAY,
   exerciseWith,
   isoFromLocalTime,
   localMoment,
@@ -417,6 +418,64 @@ describe('Missed reminder actions (AC 16, 8)', () => {
     ).toBeInTheDocument();
   });
 
+  it('keeps an error inside the item when its Skip picker opens', async () => {
+    const user = userEvent.setup();
+    const daemon = withMissed([pushUpsAt1032]);
+    daemon.api.done.mockRejectedValue(
+      daemonError('exercise_archived', 'The suggested exercise is archived'),
+    );
+    await renderToday(daemon);
+
+    await user.click(button('Done, 10:32 reminder'));
+    await findAlertWithText(
+      'Couldn’t log it. The suggested exercise is archived.',
+      missedItem(0),
+    );
+    await user.click(button('Skip, 10:32 reminder'));
+
+    expect(skipPicker(missedItem(0))).toBeInTheDocument();
+    expect(
+      within(missedItem(0))
+        .getAllByRole('alert')
+        .map((alert) => alert.textContent.trim()),
+    ).toEqual(['Couldn’t log it. The suggested exercise is archived.']);
+  });
+
+  it('closes the item’s picker after a failed skip and shows the error by its buttons, until the next action starts', async () => {
+    const user = userEvent.setup();
+    const daemon = withMissed([pushUpsAt1032]);
+    daemon.api.skip.mockRejectedValue(
+      daemonError('storage_error', 'The data file could not be written'),
+    );
+    daemon.api.done.mockReturnValue(deferred<DoneResponse>().promise);
+    await renderToday(daemon);
+
+    await user.click(button('Skip, 10:32 reminder'));
+    await user.click(
+      within(skipPicker(missedItem(0))).getByRole('button', {
+        name: 'tired',
+      }),
+    );
+    await findAlertWithText(
+      'Couldn’t skip. The data file could not be written.',
+      missedItem(0),
+    );
+
+    expect(
+      within(missedItem(0)).queryByRole('group', {
+        name: 'Why skip? (optional)',
+      }),
+    ).not.toBeInTheDocument();
+    expect(button('Done, 10:32 reminder')).toBeInTheDocument();
+    expect(button('Skip, 10:32 reminder')).toBeInTheDocument();
+
+    await user.click(button('Done, 10:32 reminder'));
+    await waitFor(() => {
+      expect(daemon.api.done).toHaveBeenCalledOnce();
+    });
+    expect(within(missedItem(0)).queryAllByRole('alert')).toEqual([]);
+  });
+
   it('announces a Done on a missed reminder with its time', async () => {
     const user = userEvent.setup();
     await renderToday(withMissed([pushUpsAt1032]));
@@ -444,5 +503,57 @@ describe('Missed reminder actions (AC 16, 8)', () => {
     await waitFor(() => {
       expect(announcer()).toHaveTextContent(/^Skipped the 10:32 reminder\.$/);
     });
+  });
+});
+
+describe('Missed reminders after a successful action (AC 16, review M2)', () => {
+  it('refetches the missed list and the state after Done, so the item goes with the stream closed for good', async () => {
+    const user = userEvent.setup();
+    const daemon = withMissed([pushUpsAt1032, noSuggestionAt0905]);
+    await renderToday(daemon);
+    await daemon.closeStream();
+    daemon.changeOnWrite(() => {
+      daemon.missed = [noSuggestionAt0905];
+      daemon.state = stateWith({ nextDueAt: isoFromLocalTime(11, 30) });
+    });
+
+    await user.click(button('Done, 10:32 reminder'));
+
+    await waitFor(() => {
+      expect(missedItems()).toHaveLength(1);
+    });
+    expect(
+      screen.queryByRole('button', { name: 'Done, 10:32 reminder' }),
+    ).not.toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', {
+        level: 2,
+        name: 'Next reminder at 11:30',
+      }),
+    ).toBeInTheDocument();
+    expect(daemon.api.getMissedReminders).toHaveBeenCalledTimes(2);
+    expect(daemon.api.getMissedReminders).toHaveBeenLastCalledWith(TODAY);
+    expect(daemon.api.getState).toHaveBeenCalledTimes(2);
+  });
+
+  it('refetches the missed list after a skip, so the empty state shows with the stream closed for good', async () => {
+    const user = userEvent.setup();
+    const daemon = withMissed([pushUpsAt1032]);
+    await renderToday(daemon);
+    await daemon.closeStream();
+    daemon.changeOnWrite(() => {
+      daemon.missed = [];
+    });
+
+    await user.click(button('Skip, 10:32 reminder'));
+    await user.click(
+      within(skipPicker(missedItem(0))).getByRole('button', {
+        name: 'injury',
+      }),
+    );
+
+    expect(
+      await within(missedSection()).findByText('No missed reminders today.'),
+    ).toBeInTheDocument();
   });
 });
