@@ -44,7 +44,6 @@ import {
   type EventStream,
   type SentEvent,
 } from '../helpers/sse.js';
-import { RecordingLogger } from '../helpers/recording-logger.js';
 
 // ACs 3–7, 9 and 21 (scheduler writes): the reminder service, driven tick by
 // tick with a fake clock and a temporary data folder.
@@ -1291,7 +1290,7 @@ describe('marking the open reminders missed (AC 14, FR-27)', () => {
       clock,
       config: () => testConfig,
       startedAt: startup,
-      events: createEventHub({ clock, logger: new RecordingLogger() }),
+      events: createEventHub({ clock }),
     });
     return {
       service,
