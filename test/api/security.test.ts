@@ -725,6 +725,9 @@ describe('every registered route', () => {
         // GH-21 AC 17
         'POST /api/pause',
         'POST /api/resume',
+        // GH-7 ACs 1–2
+        'PATCH /api/entries/:id',
+        'DELETE /api/entries/:id',
       ]),
     );
   });
