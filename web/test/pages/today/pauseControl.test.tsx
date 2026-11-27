@@ -1,7 +1,10 @@
-import { cleanup, screen, waitFor, within } from '@testing-library/preact';
+import { act, cleanup, screen, waitFor, within } from '@testing-library/preact';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PauseResponse } from '../../../../src/api/contract';
+import type {
+  PauseResponse,
+  StateResponse,
+} from '../../../../src/api/contract';
 import {
   answerUnreadable,
   daemonError,
@@ -10,6 +13,7 @@ import {
   fakeDaemon,
 } from '../../helpers/fakeApiClient';
 import {
+  alertTexts,
   announcer,
   byWholeText,
   findAlertWithText,
@@ -25,6 +29,7 @@ import {
   isoFromLocalTime,
   isoTomorrowAt,
   localMoment,
+  missedReminderWith,
   reminderWith,
   stateWith,
 } from '../../helpers/state';
@@ -450,6 +455,48 @@ describe('Pause control follows the state (AC 15)', () => {
     await user.click(pauseButton('Pause 30 min'));
 
     expect(await findAlertWithText(text, pauseSection())).toBeInTheDocument();
+  });
+});
+
+describe('Pause control errors while the state stays the same (AC 10, review n1)', () => {
+  it('keeps the pause error when the state refetched after a Done on a missed reminder is unchanged', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({
+      state: stateWith({}),
+      missed: [missedReminderWith({})],
+    });
+    daemon.api.pause.mockRejectedValue(
+      daemonError('storage_error', 'The data file could not be written'),
+    );
+    await renderToday(daemon);
+    await user.click(pauseButton('Pause 15 min'));
+    await findAlertWithText(
+      'Couldn’t pause. The data file could not be written.',
+      pauseSection(),
+    );
+    const refetchedState = deferred<StateResponse>();
+    daemon.api.getState.mockReturnValueOnce(refetchedState.promise);
+    daemon.changeOnWrite(() => {
+      daemon.missed = [];
+    });
+
+    await user.click(
+      screen.getByRole('button', { name: 'Done, 10:32 reminder' }),
+    );
+    await waitFor(() => {
+      expect(daemon.api.getState).toHaveBeenCalledTimes(2);
+    });
+    await act(async () => {
+      refetchedState.resolve(structuredClone(daemon.state));
+      await refetchedState.promise;
+    });
+
+    expect(
+      await screen.findByText('No missed reminders today.'),
+    ).toBeInTheDocument();
+    expect(alertTexts(pauseSection())).toEqual([
+      'Couldn’t pause. The data file could not be written.',
+    ]);
   });
 });
 

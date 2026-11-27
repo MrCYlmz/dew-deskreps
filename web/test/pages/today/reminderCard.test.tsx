@@ -1,4 +1,4 @@
-import { cleanup, screen, waitFor, within } from '@testing-library/preact';
+import { act, cleanup, screen, waitFor, within } from '@testing-library/preact';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -6,6 +6,7 @@ import type {
   Reminder,
   SkipResponse,
   SnoozeResponse,
+  StateResponse,
 } from '../../../../src/api/contract';
 import {
   answerUnreadable,
@@ -37,6 +38,7 @@ import {
   isoFromLocalTime,
   isoTomorrowAt,
   localMoment,
+  missedReminderWith,
   plank,
   pushUps,
   reminderWith,
@@ -998,6 +1000,54 @@ describe('Reminder card errors (AC 10)', () => {
       expect(daemon.api.snooze).toHaveBeenCalledOnce();
     });
     expect(alertTexts(card)).toEqual([]);
+  });
+});
+
+describe('Reminder card errors while the state stays the same (AC 10, review n1)', () => {
+  const snoozeError = 'Couldn’t snooze. The data file could not be written.';
+
+  async function cardWithFailedSnooze(): Promise<FakeDaemon> {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({}, { missed: [missedReminderWith({})] });
+    daemon.api.snooze.mockRejectedValue(
+      daemonError('storage_error', 'The data file could not be written'),
+    );
+    await renderToday(daemon);
+    await user.click(button('Snooze 10 min'));
+    await findAlertWithText(snoozeError, cardRegion('Time to move'));
+    return daemon;
+  }
+
+  it('keeps the card’s error when the state refetched after a Done on a missed reminder is unchanged', async () => {
+    const user = userEvent.setup();
+    const daemon = await cardWithFailedSnooze();
+    const refetchedState = deferred<StateResponse>();
+    daemon.api.getState.mockReturnValueOnce(refetchedState.promise);
+    daemon.changeOnWrite(() => {
+      daemon.missed = [];
+    });
+
+    await user.click(button('Done, 10:32 reminder'));
+    await waitFor(() => {
+      expect(daemon.api.getState).toHaveBeenCalledTimes(2);
+    });
+    await act(async () => {
+      refetchedState.resolve(structuredClone(daemon.state));
+      await refetchedState.promise;
+    });
+
+    expect(
+      await screen.findByText('No missed reminders today.'),
+    ).toBeInTheDocument();
+    expect(alertTexts(cardRegion('Time to move'))).toEqual([snoozeError]);
+  });
+
+  it('keeps the card’s error when a state event leaves the state as it was', async () => {
+    const daemon = await cardWithFailedSnooze();
+
+    await daemon.sendState(structuredClone(daemon.state));
+
+    expect(alertTexts(cardRegion('Time to move'))).toEqual([snoozeError]);
   });
 });
 

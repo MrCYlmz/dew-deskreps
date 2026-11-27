@@ -1,10 +1,11 @@
-import { cleanup, screen, waitFor, within } from '@testing-library/preact';
+import { act, cleanup, screen, waitFor, within } from '@testing-library/preact';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Reminder, StateResponse } from '../../../../src/api/contract';
 import {
   daemonError,
   daemonUnreachable,
+  deferred,
   fakeDaemon,
   type FakeDaemon,
 } from '../../helpers/fakeApiClient';
@@ -74,24 +75,24 @@ function focusedText(): string {
 async function actionChangesState(
   daemon: FakeDaemon,
   next: StateResponse,
-  act: () => Promise<void>,
+  action: () => Promise<void>,
 ): Promise<void> {
   daemon.changeOnWrite(() => {
     daemon.state = next;
   });
-  await act();
+  await action();
   await daemon.sendState(next);
 }
 
 async function actionChangesMissed(
   daemon: FakeDaemon,
   missed: Reminder[],
-  act: () => Promise<void>,
+  action: () => Promise<void>,
 ): Promise<void> {
   daemon.changeOnWrite(() => {
     daemon.missed = missed;
   });
-  await act();
+  await action();
   await daemon.sendChanged('reminders');
 }
 
@@ -496,6 +497,54 @@ describe('Focus after a pause action (AC 20, UI draft §4)', () => {
 
     expect(
       within(pauseSection()).getByText(byWholeText('Paused until 13:00')),
+    ).toBeInTheDocument();
+    expect(minutes).toHaveFocus();
+  });
+
+  it('takes no focus for a later pause change from another client after the user’s own pause whose state refetch failed', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({
+      state: stateWith({}),
+      missed: [pushUpsAt1032],
+    });
+    await renderToday(daemon);
+    await daemon.closeStream();
+    daemon.api.getState.mockRejectedValueOnce(daemonUnreachable());
+
+    await user.click(button('Pause 15 min'));
+    await waitFor(() => {
+      expect(daemon.api.getState).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(button('Pause 15 min')).not.toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+    });
+
+    // The own pause has long ended when another client pauses; the view
+    // sees it in the state refetched after a Done on the missed list.
+    vi.setSystemTime(localMoment(11, 0));
+    const refetchedState = deferred<StateResponse>();
+    daemon.api.getState.mockReturnValueOnce(refetchedState.promise);
+    daemon.changeOnWrite(() => {
+      daemon.missed = [];
+    });
+    await user.click(button('Done, 10:32 reminder'));
+    expect(
+      await within(missedSection()).findByText('No missed reminders today.'),
+    ).toBeInTheDocument();
+    const minutes = within(pauseSection()).getByRole('spinbutton', {
+      name: 'Minutes',
+    });
+    await user.click(minutes);
+    await act(async () => {
+      refetchedState.resolve(pausedUntil1230);
+      await refetchedState.promise;
+    });
+
+    expect(
+      within(pauseSection()).getByText(byWholeText('Paused until 12:30')),
     ).toBeInTheDocument();
     expect(minutes).toHaveFocus();
   });
