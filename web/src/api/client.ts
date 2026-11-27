@@ -48,6 +48,8 @@ export interface EventHandlers {
   onState(state: StateResponse): void;
   onChanged(kind: ChangedEvent['kind']): void;
   onClosed(): void;
+  // The stream opened again after EventSource lost it and retried on its own.
+  onReconnected(): void;
 }
 
 export interface ApiClient {
@@ -174,10 +176,17 @@ export function createApiClient(): ApiClient {
         const changed = parseEvent(ChangedEventSchema, event);
         if (changed) handlers.onChanged(changed.kind);
       });
+      // A retry before the first open is still the first connection.
+      let stream: 'connecting' | 'open' | 'lost' = 'connecting';
+      source.addEventListener('open', () => {
+        if (stream === 'lost') handlers.onReconnected();
+        stream = 'open';
+      });
       // EventSource fires `error` both while it retries on its own and when
       // it gives up; only a stream closed for good is reported (A39).
       source.addEventListener('error', () => {
         if (source.readyState === EventSource.CLOSED) handlers.onClosed();
+        else if (stream === 'open') stream = 'lost';
       });
       return () => {
         source.close();

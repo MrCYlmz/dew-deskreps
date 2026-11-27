@@ -95,7 +95,6 @@ export function useToday(api: ApiClient): TodayViewModel {
     config: 0,
     reminders: 0,
   });
-  const stateFromEvent = useRef(false);
   const shownDate = useRef(localDate(new Date()));
   const inFlight = useRef(new Set<string>());
   const announcements = useRef(0);
@@ -157,6 +156,10 @@ export function useToday(api: ApiClient): TodayViewModel {
     }
   }
 
+  function loadState(): void {
+    load('state', () => api.getState(), showState);
+  }
+
   function showState(next: StateResponse): void {
     setState(next);
     setActions((current) =>
@@ -177,22 +180,23 @@ export function useToday(api: ApiClient): TodayViewModel {
     mounted.current = true;
     const unsubscribe = api.subscribe({
       onState(next) {
-        stateFromEvent.current = true;
+        // A state event is newer than any state request still under way.
+        latestRequest.current.state += 1;
         showState(next);
       },
       onChanged: refetch,
       onClosed() {
         setStreamClosed(true);
       },
-    });
-    load(
-      'state',
-      () => api.getState(),
-      (response) => {
-        // A state event that came first is newer than this answer.
-        if (!stateFromEvent.current) showState(response);
+      // `changed` events sent while the stream was down are lost (AC 3); the
+      // daemon sends a fresh state on connect.
+      onReconnected() {
+        loadMissed();
+        refetch('exercises');
+        refetch('config');
       },
-    );
+    });
+    loadState();
     refetch('exercises');
     refetch('config');
     loadMissed();
@@ -232,7 +236,11 @@ export function useToday(api: ApiClient): TodayViewModel {
     call().then(
       (result) => {
         settle(null);
-        if (mounted.current) announce(announcementFor(result));
+        if (!mounted.current) return;
+        announce(announcementFor(result));
+        // Without the event stream the view would not see the change.
+        loadState();
+        if (key.startsWith('missed:')) loadMissed();
       },
       (error: unknown) => {
         if (!(error instanceof ApiError)) {

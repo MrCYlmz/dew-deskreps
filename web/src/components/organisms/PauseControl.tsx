@@ -1,4 +1,4 @@
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { PauseRequest } from '../../../../src/api/contract';
 import {
   describePauseEnd,
@@ -33,12 +33,33 @@ export function PauseControl({
   const [minutesError, setMinutesError] = useState<string | null>(null);
   const [untilError, setUntilError] = useState<string | null>(null);
   const [untilTyped, setUntilTyped] = useState('');
+  // Set when the user pauses or resumes here, so only the pause change that
+  // follows moves focus, not one from another client or the clock.
+  const ownAction = useRef(false);
   // Pausing moves focus to the "Paused until" line, resuming to the heading:
-  // each is the section's only tabindex -1 element in its state.
+  // each is the section's only tabindex -1 element in its state. Focus whose
+  // element went with the change moves there too.
   const sectionRef = useFocusOnChange<HTMLElement>(
     pausedUntil ?? 'not paused',
-    (section) => section.querySelector<HTMLElement>('[tabindex="-1"]'),
+    (section) =>
+      ownAction.current || !section.contains(document.activeElement)
+        ? section.querySelector<HTMLElement>('[tabindex="-1"]')
+        : null,
   );
+
+  // Runs after the focus move above, which reads the flag first.
+  useEffect(() => {
+    ownAction.current = false;
+  }, [pausedUntil]);
+
+  useEffect(() => {
+    if (error) ownAction.current = false;
+  }, [error]);
+
+  const pause = (request: PauseRequest) => {
+    ownAction.current = true;
+    onPause(request);
+  };
 
   const untilEnd = nextOccurrence(untilTyped, new Date());
   const paused = pausedUntil !== null;
@@ -51,7 +72,7 @@ export function PauseControl({
             key={minutes}
             busy={busy}
             onClick={() => {
-              onPause({ minutes });
+              pause({ minutes });
             }}
           >
             {`Pause ${String(minutes)} min`}
@@ -71,7 +92,7 @@ export function PauseControl({
               minutesRef.current?.focus();
               return;
             }
-            onPause({ minutes });
+            pause({ minutes });
           }}
         >
           <Field
@@ -107,7 +128,7 @@ export function PauseControl({
               untilRef.current?.focus();
               return;
             }
-            onPause({ until: end.toISOString() });
+            pause({ until: end.toISOString() });
           }}
         >
           <Field
@@ -142,23 +163,30 @@ export function PauseControl({
       <h2 class="section__heading" tabindex={paused ? undefined : -1}>
         Pause reminders
       </h2>
-      {paused ? (
+      {/* The controls keep their place in the tree either way, so the typed
+          values survive a pause starting or ending. */}
+      {paused && (
         <>
           <div class="pause-status">
             <p class="pause-status__text" tabindex={-1}>
               {`Paused until ${pausedUntil}`}
             </p>
-            <Button variant="primary" busy={busy} onClick={onResume}>
+            <Button
+              variant="primary"
+              busy={busy}
+              onClick={() => {
+                ownAction.current = true;
+                onResume();
+              }}
+            >
               Resume
             </Button>
           </div>
           <h3 class="section__subheading">Change the pause</h3>
           <p class="pause-control__hint">A new pause replaces the end time.</p>
-          {controls}
         </>
-      ) : (
-        controls
       )}
+      {controls}
       {error && <Alert>{error}</Alert>}
     </section>
   );

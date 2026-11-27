@@ -39,6 +39,14 @@ export function ChoiceForm({
     (firstChoiceRef.current ?? textRef.current)?.focus();
   }, []);
 
+  // Choices may repeat, so a choice's key also counts its earlier repeats.
+  const seen = new Map<string, number>();
+  const keyed = choices.map((choice) => {
+    const repeat = seen.get(choice) ?? 0;
+    seen.set(choice, repeat + 1);
+    return { choice, key: `${choice}#${String(repeat)}` };
+  });
+
   return (
     <form
       onSubmit={(event) => {
@@ -56,9 +64,9 @@ export function ChoiceForm({
         <legend class="choice-form__legend">{legend}</legend>
         {choices.length > 0 && (
           <div class="button-row">
-            {choices.map((choice, position) => (
+            {keyed.map(({ choice, key }, position) => (
               <Button
-                key={choice}
+                key={key}
                 ref={position === 0 ? firstChoiceRef : undefined}
                 busy={busy}
                 onClick={() => {

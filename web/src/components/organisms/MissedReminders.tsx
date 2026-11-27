@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { SkipRequest } from '../../../../src/api/contract';
 import { skipRequestFrom } from '../../logic/skipRequest';
 import { Alert } from '../atoms/Alert';
@@ -86,6 +86,7 @@ function MissedItem({ reminder, skipReasons, onFocusIn }: MissedItemProps) {
   const [askingWhy, setAskingWhy] = useState(false);
   const skipButtonRef = useRef<HTMLButtonElement | null>(null);
   const focusSkipOnClose = useRef(false);
+  const skipSent = useRef(false);
 
   useEffect(() => {
     if (!askingWhy && focusSkipOnClose.current) {
@@ -95,6 +96,15 @@ function MissedItem({ reminder, skipReasons, onFocusIn }: MissedItemProps) {
   }, [askingWhy]);
 
   const { time, suggestion, busy, error, onDone, onSkip } = reminder;
+
+  // A failed skip closes the picker, so its error shows by the buttons. A
+  // layout effect, so the picker never shows next to the error.
+  useLayoutEffect(() => {
+    if (busy || !skipSent.current) return;
+    skipSent.current = false;
+    if (error) setAskingWhy(false);
+  }, [busy, error]);
+
   return (
     <li
       class="missed-item"
@@ -145,9 +155,11 @@ function MissedItem({ reminder, skipReasons, onFocusIn }: MissedItemProps) {
               cancelLabel="Cancel"
               busy={busy}
               onChoose={(reason) => {
+                skipSent.current = true;
                 onSkip({ reason });
               }}
               onSubmitText={(text) => {
+                skipSent.current = true;
                 onSkip(skipRequestFrom(text));
               }}
               onCancel={() => {
