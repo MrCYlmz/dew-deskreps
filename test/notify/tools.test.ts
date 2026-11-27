@@ -6,7 +6,11 @@ import { afterEach, describe, expect, test } from 'vitest';
 import type { ProgramExit } from '../../src/notify/programs.js';
 import { lookUpTools } from '../../src/notify/tools.js';
 import { makeTempDir, removeTempDir } from '../helpers/data-file.js';
-import { answersVersion, FakePrograms } from '../helpers/fake-programs.js';
+import {
+  answersVersion,
+  FakePrograms,
+  type Respond,
+} from '../helpers/fake-programs.js';
 import { RecordingLogger } from '../helpers/recording-logger.js';
 
 // GH-4 AC 3 and AC 5 (SPEC §5, SR-10): the tools are looked up once, in the
@@ -205,6 +209,47 @@ describe('notify-send (AC 5)', () => {
       expect(tools.warnings).toEqual([]);
     },
   );
+
+  // The real notify-send prints the path it was started by, which is the
+  // absolute one (SR-10): "/usr/bin/notify-send 0.8.3".
+  function answersWithPath(version: string): Respond {
+    return (file, args) =>
+      args.includes('--version')
+        ? { kind: 'exited', code: 0, stdout: `${file} ${version}\n` }
+        : undefined;
+  }
+
+  test.each([
+    ['0.8.3', true],
+    ['0.7.3', false],
+  ])(
+    'an answer prefixed with the absolute path, version %s, is read by its version',
+    async (version, used) => {
+      const dir = await binDir('notify-send', 'pw-play');
+
+      const tools = await lookUp(
+        dir,
+        new FakePrograms(answersWithPath(version)),
+      ).tools;
+
+      expect(tools.notifySend).toBe(
+        used ? join(dir, 'notify-send') : undefined,
+      );
+      expect(tools.warnings).toEqual(used ? [] : ['notify_send_too_old']);
+    },
+  );
+
+  test('a version-like folder name in the printed path does not count as the version', async () => {
+    const dir = join(await binDir(), 'libnotify-0.7.1');
+    await mkdir(dir);
+    await executable(join(dir, 'notify-send'));
+
+    const tools = await lookUp(dir, new FakePrograms(answersWithPath('0.8.3')))
+      .tools;
+
+    expect(tools.notifySend).toBe(join(dir, 'notify-send'));
+    expect(tools.warnings).not.toContain('notify_send_too_old');
+  });
 
   test.each(['0.7.10', '0.7.3'])(
     'version %s is too old: notify_send_too_old, a hint in the log, and no notify-send to use',
