@@ -13,6 +13,7 @@ import { actionErrorText, type ActionName } from '../../logic/actionError';
 import { formatClockTime } from '../../logic/formatClockTime';
 import { formatDueTime } from '../../logic/formatDueTime';
 import { localDate } from '../../logic/localDate';
+import { isSameState } from '../../logic/sameState';
 import { usableSuggestionText } from '../../logic/suggestion';
 
 export type RefetchKind = Exclude<ChangedEvent['kind'], 'entries'>;
@@ -20,6 +21,9 @@ export type RefetchKind = Exclude<ChangedEvent['kind'], 'entries'>;
 export interface ActionStatus {
   busy: boolean;
   error: string | null;
+  // True after the action succeeded while the state refetched for it is
+  // under way, so a later change can be told apart from the action's own.
+  confirming: boolean;
 }
 
 export interface Announcement {
@@ -53,7 +57,7 @@ export type TodayViewModel =
 
 type Resource = 'state' | RefetchKind;
 
-const idle: ActionStatus = { busy: false, error: null };
+const idle: ActionStatus = { busy: false, error: null, confirming: false };
 const CARD = 'card';
 const PAUSE = 'pause';
 const missedKey = (reminderId: string) => `missed:${reminderId}`;
@@ -98,16 +102,17 @@ export function useToday(api: ApiClient): TodayViewModel {
   const shownDate = useRef(localDate(new Date()));
   const inFlight = useRef(new Set<string>());
   const announcements = useRef(0);
+  const shownState = useRef<StateResponse | null>(null);
 
   function load<Value>(
     resource: Resource,
     fetchValue: () => Promise<Value>,
     show: (value: Value) => void,
-  ): void {
+  ): Promise<void> {
     const request = ++latestRequest.current[resource];
     const isLatest = () =>
       mounted.current && request === latestRequest.current[resource];
-    fetchValue().then(
+    return fetchValue().then(
       (value) => {
         if (!isLatest()) return;
         show(value);
@@ -121,7 +126,7 @@ export function useToday(api: ApiClient): TodayViewModel {
   }
 
   function loadMissed(): void {
-    load(
+    void load(
       'reminders',
       () => api.getMissedReminders(shownDate.current),
       (response) => {
@@ -139,7 +144,7 @@ export function useToday(api: ApiClient): TodayViewModel {
         loadMissed();
         break;
       case 'exercises':
-        load(
+        void load(
           'exercises',
           () => api.getExercises(),
           (response) => {
@@ -148,7 +153,7 @@ export function useToday(api: ApiClient): TodayViewModel {
         );
         break;
       case 'config':
-        load('config', () => api.getConfig(), setConfig);
+        void load('config', () => api.getConfig(), setConfig);
         break;
       case 'entries':
         // The Today view shows no entries yet (#23).
@@ -156,15 +161,19 @@ export function useToday(api: ApiClient): TodayViewModel {
     }
   }
 
-  function loadState(): void {
-    load('state', () => api.getState(), showState);
+  function loadState(): Promise<void> {
+    return load('state', () => api.getState(), showState);
   }
 
   function showState(next: StateResponse): void {
+    const shown = shownState.current;
+    shownState.current = next;
     setState(next);
-    setActions((current) =>
-      clearErrors(current, (key) => key === CARD || key === PAUSE),
-    );
+    if (!shown || !isSameState(shown, next)) {
+      setActions((current) =>
+        clearErrors(current, (key) => key === CARD || key === PAUSE),
+      );
+    }
     // A54: the missed list is today's; a new local date needs a new list.
     const today = localDate(new Date());
     if (today !== shownDate.current) {
@@ -196,7 +205,7 @@ export function useToday(api: ApiClient): TodayViewModel {
         refetch('config');
       },
     });
-    loadState();
+    void loadState();
     refetch('exercises');
     refetch('config');
     loadMissed();
@@ -221,7 +230,7 @@ export function useToday(api: ApiClient): TodayViewModel {
     inFlight.current.add(key);
     setActions((current) => ({
       ...current,
-      [key]: { busy: true, error: null },
+      [key]: { busy: true, error: null, confirming: false },
     }));
     const settle = (status: ActionStatus | null) => {
       inFlight.current.delete(key);
@@ -235,11 +244,19 @@ export function useToday(api: ApiClient): TodayViewModel {
     };
     call().then(
       (result) => {
-        settle(null);
+        const confirming = { busy: false, error: null, confirming: true };
+        settle(confirming);
         if (!mounted.current) return;
         announce(announcementFor(result));
         // Without the event stream the view would not see the change.
-        loadState();
+        void loadState().then(() => {
+          if (!mounted.current) return;
+          setActions((current) =>
+            current[key] === confirming
+              ? clearErrors(current, (other) => other === key)
+              : current,
+          );
+        });
         if (key.startsWith('missed:')) loadMissed();
       },
       (error: unknown) => {
@@ -247,7 +264,11 @@ export function useToday(api: ApiClient): TodayViewModel {
           settle(null);
           throw error;
         }
-        settle({ busy: false, error: actionErrorText(action, error.failure) });
+        settle({
+          busy: false,
+          error: actionErrorText(action, error.failure),
+          confirming: false,
+        });
       },
     );
   }

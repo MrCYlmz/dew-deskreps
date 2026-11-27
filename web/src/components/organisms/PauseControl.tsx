@@ -14,6 +14,8 @@ interface PauseControlProps {
   // Local end time as shown ("12:30", "00:15 tomorrow"); null when not paused.
   pausedUntil: string | null;
   busy: boolean;
+  // The action succeeded and the state it changed is still on its way.
+  confirming: boolean;
   error: string | null;
   onPause: (request: PauseRequest) => void;
   onResume: () => void;
@@ -24,6 +26,7 @@ const QUICK_PAUSE_MINUTES = [15, 30, 60];
 export function PauseControl({
   pausedUntil,
   busy,
+  confirming,
   error,
   onPause,
   onResume,
@@ -55,16 +58,18 @@ export function PauseControl({
 
   // A pause that succeeds while paused may leave the end as it was, so no
   // pause change follows: focus goes to the "Paused until" line now, which
-  // stays the focused element if the end then changes.
+  // stays the focused element if the end then changes. Once the state that
+  // follows the action has come or failed to come, a later pause change is
+  // not the user's own.
   useEffect(() => {
     if (busy || ownAction.current === null) return;
-    if (error) {
+    if (error || !confirming) {
       ownAction.current = null;
     } else if (ownAction.current === 'pause' && statusRef.current) {
       ownAction.current = null;
       statusRef.current.focus();
     }
-  }, [busy, error]);
+  }, [busy, confirming, error]);
 
   const pause = (request: PauseRequest) => {
     ownAction.current = 'pause';

@@ -137,6 +137,7 @@ function TodayContent({ viewModel }: { viewModel: TodayReady }) {
         <PauseControl
           pausedUntil={state.pause && formatDueTime(state.pause.until, now)}
           busy={viewModel.pauseAction.busy}
+          confirming={viewModel.pauseAction.confirming}
           error={viewModel.pauseAction.error}
           onPause={viewModel.onPause}
           onResume={viewModel.onResume}
