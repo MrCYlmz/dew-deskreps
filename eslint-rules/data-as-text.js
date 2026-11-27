@@ -5,38 +5,10 @@
 // values from data are checked in review.
 
 // HTML attribute names are case-insensitive, so URL names are compared in
-// lower case; an `xlink:href` counts as an href.
+// lower case; an `xlink:href` counts as an href, and so does `xlinkHref`,
+// which Preact renames to href on SVG elements.
 const URL_ATTRIBUTES = new Set(['href', 'src']);
 const MARKUP_PROPERTIES = new Set(['innerHTML', 'outerHTML']);
-
-function staticString(node) {
-  if (node.type === 'Literal' && typeof node.value === 'string') {
-    return node.value;
-  }
-  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
-    return node.quasis[0].value.cooked;
-  }
-  return undefined;
-}
-
-function urlAttribute(name) {
-  const localName = name?.toLowerCase().split(':').pop();
-  return URL_ATTRIBUTES.has(localName) ? localName : undefined;
-}
-
-function memberName(member) {
-  if (!member.computed && member.property.type === 'Identifier') {
-    return member.property.name;
-  }
-  return staticString(member.property);
-}
-
-function propertyKeyName(property) {
-  if (!property.computed && property.key.type === 'Identifier') {
-    return property.key.name;
-  }
-  return staticString(property.key);
-}
 
 function findVariable(scope, name) {
   for (let current = scope; current; current = current.upper) {
@@ -48,11 +20,85 @@ function findVariable(scope, name) {
   return undefined;
 }
 
+// The initializer of the const an identifier names, with the scope it is
+// declared in; a const already on the lookup path is a cycle and resolves to
+// nothing.
+function constInitializer(identifier, scope, visited) {
+  const variable = findVariable(scope, identifier.name);
+  const definition = variable?.defs[0];
+  if (
+    definition?.type !== 'Variable' ||
+    definition.parent.kind !== 'const' ||
+    definition.node.init == null ||
+    visited.has(variable)
+  ) {
+    return undefined;
+  }
+  return {
+    init: definition.node.init,
+    scope: variable.scope,
+    visited: new Set(visited).add(variable),
+  };
+}
+
+// A string written in the source, directly or through a const.
+function staticString(node, scope, visited = new Set()) {
+  if (node.type === 'Literal' && typeof node.value === 'string') {
+    return node.value;
+  }
+  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+    return node.quasis[0].value.cooked;
+  }
+  if (node.type === 'Identifier') {
+    const resolved = constInitializer(node, scope, visited);
+    return resolved
+      ? staticString(resolved.init, resolved.scope, resolved.visited)
+      : undefined;
+  }
+  return undefined;
+}
+
+function urlAttribute(name) {
+  const localName = name?.toLowerCase().split(':').pop();
+  if (localName === 'xlinkhref') {
+    return 'href';
+  }
+  return URL_ATTRIBUTES.has(localName) ? localName : undefined;
+}
+
+function memberName(member, scope) {
+  if (!member.computed && member.property.type === 'Identifier') {
+    return member.property.name;
+  }
+  return staticString(member.property, scope);
+}
+
+function propertyKeyName(property, scope) {
+  if (!property.computed && property.key.type === 'Identifier') {
+    return property.key.name;
+  }
+  return staticString(property.key, scope);
+}
+
+// `undefined` and `null` set no URL: Preact leaves the attribute out.
+function isNoUrl(node, scope) {
+  if (node.type === 'Literal') {
+    return node.raw === 'null';
+  }
+  return (
+    node.type === 'Identifier' &&
+    node.name === 'undefined' &&
+    !findVariable(scope, 'undefined')?.defs.length
+  );
+}
+
 // A static path is a string written in the source: a literal, a template
 // without expressions, a choice between static paths, or a const holding one.
-// A const's initializer is resolved in the scope it is declared in; a const
-// already on the lookup path is a cycle and not static.
+// No URL at all is allowed wherever a static path is.
 function isStaticPath(node, scope, visited = new Set()) {
+  if (isNoUrl(node, scope)) {
+    return true;
+  }
   switch (node.type) {
     case 'Literal':
       return typeof node.value === 'string';
@@ -64,20 +110,10 @@ function isStaticPath(node, scope, visited = new Set()) {
         isStaticPath(node.alternate, scope, visited)
       );
     case 'Identifier': {
-      const variable = findVariable(scope, node.name);
-      const definition = variable?.defs[0];
-      if (
-        definition?.type !== 'Variable' ||
-        definition.parent.kind !== 'const' ||
-        definition.node.init == null ||
-        visited.has(variable)
-      ) {
-        return false;
-      }
-      return isStaticPath(
-        definition.node.init,
-        variable.scope,
-        new Set(visited).add(variable),
+      const resolved = constInitializer(node, scope, visited);
+      return (
+        resolved !== undefined &&
+        isStaticPath(resolved.init, resolved.scope, resolved.visited)
       );
     }
     default:
@@ -109,7 +145,7 @@ const dataAsText = {
 
     return {
       MemberExpression(node) {
-        const property = memberName(node);
+        const property = memberName(node, sourceCode.getScope(node));
         if (MARKUP_PROPERTIES.has(property)) {
           context.report({ node, messageId: 'markup', data: { property } });
         }
@@ -134,7 +170,7 @@ const dataAsText = {
         if (node.parent.type !== 'ObjectExpression') {
           return;
         }
-        const key = propertyKeyName(node);
+        const key = propertyKeyName(node, sourceCode.getScope(node));
         if (key === 'dangerouslySetInnerHTML') {
           context.report({ node, messageId: 'dangerouslySetInnerHtml' });
           return;
@@ -156,7 +192,12 @@ const dataAsText = {
         if (node.left.type !== 'MemberExpression') {
           return;
         }
-        const attribute = urlAttribute(memberName(node.left));
+        const name = memberName(node.left, sourceCode.getScope(node));
+        if (name === 'dangerouslySetInnerHTML') {
+          context.report({ node, messageId: 'dangerouslySetInnerHtml' });
+          return;
+        }
+        const attribute = urlAttribute(name);
         if (attribute) {
           checkUrl(attribute, node.right, node);
         }
@@ -165,7 +206,8 @@ const dataAsText = {
         if (node.callee.type !== 'MemberExpression') {
           return;
         }
-        const method = memberName(node.callee);
+        const scope = sourceCode.getScope(node);
+        const method = memberName(node.callee, scope);
         let nameArgument;
         let value;
         if (method === 'setAttribute') {
@@ -176,7 +218,7 @@ const dataAsText = {
           return;
         }
         const attribute =
-          nameArgument && urlAttribute(staticString(nameArgument));
+          nameArgument && urlAttribute(staticString(nameArgument, scope));
         if (attribute && value) {
           checkUrl(attribute, value, node);
         }
