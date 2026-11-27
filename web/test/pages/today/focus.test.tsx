@@ -8,7 +8,11 @@ import {
   fakeDaemon,
   type FakeDaemon,
 } from '../../helpers/fakeApiClient';
-import { missedSection, pauseSection } from '../../helpers/queries';
+import {
+  byWholeText,
+  missedSection,
+  pauseSection,
+} from '../../helpers/queries';
 import {
   installFaviconLink,
   removeFaviconLinks,
@@ -196,6 +200,90 @@ describe('Focus after a card action (AC 20, UI draft §4)', () => {
   });
 });
 
+// The picker closes when a skip fails, so focus goes to the Skip button that
+// opened it, next to the error (decisions.md, fix round 1).
+describe('Focus after a failed skip (AC 20, UI draft §4)', () => {
+  const storageError = () =>
+    daemonError('storage_error', 'The data file could not be written');
+  const skipErrorText = 'Couldn’t skip. The data file could not be written.';
+
+  it('moves focus to the card’s Skip button after a failed preset Skip', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ state: pending });
+    daemon.api.skip.mockRejectedValue(storageError());
+    await renderToday(daemon);
+
+    await user.click(button('Skip'));
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'tired' }),
+    );
+
+    expect(await screen.findByText(skipErrorText)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(button('Skip')).toHaveFocus();
+    });
+  });
+
+  it('moves focus to the card’s Skip button after a failed free-text Skip', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ state: pending });
+    daemon.api.skip.mockRejectedValue(storageError());
+    await renderToday(daemon);
+
+    await user.click(button('Skip'));
+    await user.type(
+      within(skipPicker()).getByRole('textbox', { name: 'Other reason' }),
+      'lunch',
+    );
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'Skip' }),
+    );
+
+    expect(await screen.findByText(skipErrorText)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(button('Skip')).toHaveFocus();
+    });
+  });
+
+  it('moves focus to the missed item’s Skip button after a failed preset Skip', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ missed: [pushUpsAt1032, noSuggestionAt0905] });
+    daemon.api.skip.mockRejectedValue(storageError());
+    await renderToday(daemon);
+
+    await user.click(button('Skip, 10:32 reminder'));
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'busy' }),
+    );
+
+    expect(await screen.findByText(skipErrorText)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(button('Skip, 10:32 reminder')).toHaveFocus();
+    });
+  });
+
+  it('moves focus to the missed item’s Skip button after a failed free-text Skip', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ missed: [pushUpsAt1032, noSuggestionAt0905] });
+    daemon.api.skip.mockRejectedValue(storageError());
+    await renderToday(daemon);
+
+    await user.click(button('Skip, 10:32 reminder'));
+    await user.type(
+      within(skipPicker()).getByRole('textbox', { name: 'Other reason' }),
+      'lunch',
+    );
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'Skip' }),
+    );
+
+    expect(await screen.findByText(skipErrorText)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(button('Skip, 10:32 reminder')).toHaveFocus();
+    });
+  });
+});
+
 describe('Focus when the card changes elsewhere (AC 20, UI draft §4)', () => {
   it('moves focus to the card place heading when the card goes while focus is in the Skip picker', async () => {
     const user = userEvent.setup();
@@ -369,6 +457,32 @@ describe('Focus after a pause action (AC 20, UI draft §4)', () => {
     await waitFor(() => {
       expect(focusedText()).toBe('Paused until 13:25');
     });
+  });
+
+  it('takes no focus for another client’s pause change after the user’s own pause left the end as it was', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ state: pausedUntil1230 });
+    await renderToday(daemon);
+
+    await user.type(within(pauseSection()).getByLabelText('Until'), '12:30');
+    await actionChangesState(daemon, pausedUntil1230, () =>
+      user.click(button('Pause until time')),
+    );
+    await waitFor(() => {
+      expect(daemon.api.getState).toHaveBeenCalledTimes(2);
+    });
+    const minutes = within(pauseSection()).getByRole('spinbutton', {
+      name: 'Minutes',
+    });
+    await user.type(minutes, '4');
+    await daemon.sendState(
+      stateWith({ nextDueAt: null, pause: { until: isoFromLocalTime(13, 0) } }),
+    );
+
+    expect(
+      within(pauseSection()).getByText(byWholeText('Paused until 13:00')),
+    ).toBeInTheDocument();
+    expect(minutes).toHaveFocus();
   });
 
   it('moves focus to the Pause reminders heading after Resume', async () => {

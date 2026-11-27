@@ -267,18 +267,11 @@ describe('Missed reminder actions (AC 16, 8)', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('keeps a resolved item until the list refetches on changed: reminders', async () => {
-    const user = userEvent.setup();
+  it('drops an item another client resolved when the list refetches on changed: reminders', async () => {
     const daemon = withMissed([pushUpsAt1032, noSuggestionAt0905]);
     await renderToday(daemon);
+    expect(missedItems()).toHaveLength(2);
 
-    await user.click(button('Done, 10:32 reminder'));
-    await waitFor(() => {
-      expect(button('Done, 10:32 reminder')).not.toHaveAttribute(
-        'aria-disabled',
-        'true',
-      );
-    });
     daemon.missed = [noSuggestionAt0905];
     await daemon.sendChanged('reminders');
 
