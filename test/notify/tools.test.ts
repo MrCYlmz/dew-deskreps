@@ -3,6 +3,7 @@ import { join, relative } from 'node:path';
 
 import { afterEach, describe, expect, test } from 'vitest';
 
+import type { ProgramExit } from '../../src/notify/programs.js';
 import { lookUpTools } from '../../src/notify/tools.js';
 import { makeTempDir, removeTempDir } from '../helpers/data-file.js';
 import { answersVersion, FakePrograms } from '../helpers/fake-programs.js';
@@ -214,6 +215,34 @@ describe('notify-send (AC 5)', () => {
         dir,
         new FakePrograms(answersVersion(version)),
       );
+
+      expect(await tools).toEqual({
+        notifySend: undefined,
+        soundPlayer: { name: 'pw-play', path: join(dir, 'pw-play') },
+        warnings: ['notify_send_too_old'],
+      });
+      expect(
+        logger.messages('warn').some((line) => line.includes('notify-send')),
+      ).toBe(true);
+    },
+  );
+
+  test.each([
+    ['exits non-zero', { kind: 'exited', code: 1, stdout: '' }],
+    [
+      'is killed at its timeout',
+      { kind: 'signalled', signal: 'SIGTERM', stdout: '' },
+    ],
+    [
+      'prints no version',
+      { kind: 'exited', code: 0, stdout: 'notify-send: unknown option\n' },
+    ],
+  ] satisfies [string, ProgramExit][])(
+    'a version check that %s counts as notify_send_too_old, with a hint in the log',
+    async (_case, answer) => {
+      const dir = await binDir('notify-send', 'pw-play');
+
+      const { tools, logger } = lookUp(dir, new FakePrograms(() => answer));
 
       expect(await tools).toEqual({
         notifySend: undefined,

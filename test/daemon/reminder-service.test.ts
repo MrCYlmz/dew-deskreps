@@ -1824,6 +1824,20 @@ describe('stale and dismissed notifications (GH-4 AC 13, SR-13)', () => {
     expect(app.sound.plays).toBe(1);
   });
 
+  test('a dismissed notification is logged at info with the reminder id and no exercise data (AC 13, SR-19)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    const linesBefore = app.logger.lines.length;
+
+    app.notifier.last().finish();
+    await outcomeHandled(app);
+
+    const logged = app.logger.lines.slice(linesBefore);
+    expect(logged.map(({ level }) => level)).toEqual(['info']);
+    expect(logged[0]?.message).toContain(fired.id);
+    expect(logged[0]?.message).not.toContain('Push-ups');
+  });
+
   test('an action from a notification closed because the reminder was skipped in the web UI changes nothing', async () => {
     const app = await open();
     const fired = await fireFirst(app);

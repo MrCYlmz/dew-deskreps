@@ -1323,7 +1323,7 @@ describe('desktop notifications and sound (GH-4)', () => {
     expect(started.programs.sounds()).toEqual([]);
   });
 
-  test('an unusable sound.file adds sound_file_unusable and plays the bundled sound; the warning clears when the file plays (AC 7, A50)', async () => {
+  test('an unusable sound.file adds sound_file_unusable and plays the bundled sound; the warning clears when the file plays (AC 7)', async () => {
     const where = await folders();
     await withExercise(where);
     const file = join(where.root, 'mine.oga');
