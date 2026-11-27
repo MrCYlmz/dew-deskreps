@@ -205,3 +205,85 @@ describe('SR-23 lint rule covers every script file under web/ (backend review m3
     expect(await sr23Reports(code, 'web/src/probe.jsx')).toBeGreaterThan(0);
   });
 });
+
+// Preact renames xlinkHref and xlink:href to href on SVG elements
+// (preact/src/diff/props.js), so xlinkHref is an href too.
+describe('SR-23 lint rule reports data in xlinkHref (backend review N1, security N1)', () => {
+  it.each([
+    [
+      'data in a JSX xlinkHref on an SVG link',
+      'export const C = () => (\n  <svg>\n    <a xlinkHref={data.url} />\n  </svg>\n);',
+    ],
+    [
+      'data in a JSX xlinkHref on use',
+      'export const C = () => <use xlinkHref={data.url} />;',
+    ],
+    [
+      'an xlinkHref in an inline JSX spread',
+      'export const C = () => <use {...{ xlinkHref: data.url }} />;',
+    ],
+    [
+      'data as an xlinkHref value in an object literal',
+      'export const link = { xlinkHref: data.url };',
+    ],
+    [
+      'data assigned to an xlinkHref property',
+      '(el as unknown as { xlinkHref: string }).xlinkHref = data.url;',
+    ],
+  ])('reports %s', async (_form, code) => {
+    expect(await sr23Reports(code)).toBeGreaterThan(0);
+  });
+
+  it('allows a literal xlinkHref', async () => {
+    const code = 'export const C = () => <use xlinkHref="#icon-snooze" />;';
+    expect(await sr23Reports(code)).toBe(0);
+  });
+});
+
+describe('SR-23 lint rule resolves names held in a const (backend review N2, security N2)', () => {
+  it.each([
+    [
+      'setAttribute with an href name held in a const',
+      "const n = 'href';\nel.setAttribute(n, data.url);",
+    ],
+    [
+      'an innerHTML assignment through a const key',
+      "const k = 'innerHTML';\n(el as unknown as Record<string, string>)[k] = data.text;",
+    ],
+    [
+      'data under a computed href key held in a const',
+      "const k = 'href';\nexport const link = { [k]: data.url };",
+    ],
+    [
+      'a dangerouslySetInnerHTML member assignment',
+      'declare const p: Record<string, unknown>;\np.dangerouslySetInnerHTML = { __html: data.text };',
+    ],
+  ])('reports %s', async (_form, code) => {
+    expect(await sr23Reports(code)).toBeGreaterThan(0);
+  });
+
+  it.each([
+    [
+      'setAttribute with a text attribute name held in a const',
+      "const n = 'title';\nel.setAttribute(n, data.text);",
+    ],
+    [
+      'setAttribute with an href name held in a const and a literal URL',
+      "const n = 'href';\nel.setAttribute(n, '/today');",
+    ],
+  ])('allows %s', async (_form, code) => {
+    expect(await sr23Reports(code)).toBe(0);
+  });
+});
+
+describe('SR-23 lint rule allows an href with no URL (backend review N3)', () => {
+  it.each([
+    [
+      'a literal or undefined href',
+      "export const C = () => <a href={pending ? '/today' : undefined} />;",
+    ],
+    ['a null href', 'export const C = () => <a href={null} />;'],
+  ])('allows %s', async (_form, code) => {
+    expect(await sr23Reports(code)).toBe(0);
+  });
+});
