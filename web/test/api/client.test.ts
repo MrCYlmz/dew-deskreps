@@ -1,46 +1,478 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createApiClient } from '../../src/api/client';
-import { stateWithSessionStartedAt } from '../helpers/state';
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
+import type {
+  ConfigResponse,
+  ExercisesResponse,
+  RemindersResponse,
+  StateResponse,
+} from '../../../src/api/contract';
+import { ApiError, createApiClient } from '../../src/api/client';
+import {
+  MISSED_REMINDER_ID,
+  OPEN_REMINDER_ID,
+  configWith,
+  isoFromLocalTime,
+  missedReminderWith,
+  plank,
+  pushUps,
+  reminderWith,
+  stateWith,
+} from '../helpers/state';
 
-const state = stateWithSessionStartedAt('2026-11-19T07:05:00.000Z');
+type FetchMock = Mock<typeof fetch>;
+
+interface SentRequest {
+  path: string;
+  query: Record<string, string>;
+  method: string;
+  contentType: string | null;
+  body: string | null;
+}
+
+// Reads what the client handed to fetch, whether as (url, init) or a Request.
+async function sentRequest(
+  fetchMock: FetchMock,
+  call = 0,
+): Promise<SentRequest> {
+  const args = fetchMock.mock.calls[call];
+  if (!args)
+    throw new Error(
+      `fetch was called ${String(fetchMock.mock.calls.length)} times`,
+    );
+  const [input, init] = args;
+  const request = input instanceof Request ? input : undefined;
+  const url =
+    input instanceof Request
+      ? input.url
+      : input instanceof URL
+        ? input.href
+        : input;
+  if (!request) {
+    // The client calls relative /api URLs, so the dev proxy and the daemon
+    // both serve them (playbook, Vite).
+    expect(url.startsWith('/api/')).toBe(true);
+  }
+  const parsed = new URL(url, 'http://127.0.0.1:4777');
+  const headers = new Headers(request ? request.headers : init?.headers);
+  const body = request ? await request.text() : init?.body;
+  return {
+    path: parsed.pathname,
+    query: Object.fromEntries(parsed.searchParams),
+    method: (request ? request.method : init?.method) ?? 'GET',
+    contentType: headers.get('content-type'),
+    body: typeof body === 'string' ? body : null,
+  };
+}
+
+function answering(response: () => Response): FetchMock {
+  const fetchMock: FetchMock = vi.fn(() => Promise.resolve(response()));
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+function answeringJson(body: unknown, status = 200): FetchMock {
+  return answering(() => Response.json(body, { status }));
+}
+
+function answeringText(text: string, status = 200): FetchMock {
+  return answering(
+    () =>
+      new Response(text, {
+        status,
+        headers: { 'content-type': 'application/json' },
+      }),
+  );
+}
+
+async function failureOf(request: Promise<unknown>): Promise<ApiError> {
+  try {
+    await request;
+  } catch (error) {
+    expect(error).toBeInstanceOf(ApiError);
+    return error as ApiError;
+  }
+  throw new Error('the request resolved, expected it to reject');
+}
+
+const state: StateResponse = stateWith({
+  openReminder: reminderWith({}),
+  nextDueAt: null,
+  warnings: [{ code: 'mic_check_failed', message: 'The mic check failed' }],
+});
+const exercises: ExercisesResponse = { exercises: [pushUps, plank] };
+const config: ConfigResponse = configWith({});
+const missed: RemindersResponse = {
+  reminders: [missedReminderWith({})],
+  total: 1,
+};
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('createApiClient().getState', () => {
-  it('requests GET /api/state and resolves with the state body', async () => {
-    const fetchState = vi.fn(() => Promise.resolve(Response.json(state)));
-    vi.stubGlobal('fetch', fetchState);
+describe('createApiClient reads', () => {
+  it('requests GET /api/state and resolves with the parsed state', async () => {
+    const fetchMock = answeringJson(state);
 
     await expect(createApiClient().getState()).resolves.toEqual(state);
-    expect(fetchState).toHaveBeenCalledOnce();
-    const [url, init] = fetchState.mock.calls[0] as unknown as [
-      string,
-      RequestInit | undefined,
-    ];
-    expect(url).toBe('/api/state');
-    expect(init?.method ?? 'GET').toBe('GET');
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/state');
+    expect(sent.method).toBe('GET');
   });
 
-  it('rejects when the daemon answers with an error status', async () => {
-    vi.stubGlobal('fetch', () =>
-      Promise.resolve(
-        Response.json(
-          { error: { code: 'internal', message: 'boom' } },
-          { status: 500 },
-        ),
-      ),
+  it('requests GET /api/exercises and resolves with the parsed list', async () => {
+    const fetchMock = answeringJson(exercises);
+
+    await expect(createApiClient().getExercises()).resolves.toEqual(exercises);
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/exercises');
+    expect(sent.method).toBe('GET');
+  });
+
+  it('requests GET /api/config and resolves with the parsed config', async () => {
+    const fetchMock = answeringJson(config);
+
+    await expect(createApiClient().getConfig()).resolves.toEqual(config);
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/config');
+    expect(sent.method).toBe('GET');
+  });
+
+  it("requests the given day's missed reminders and resolves with the parsed list", async () => {
+    const fetchMock = answeringJson(missed);
+
+    await expect(
+      createApiClient().getMissedReminders('2026-11-19'),
+    ).resolves.toEqual(missed);
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/reminders');
+    expect(sent.method).toBe('GET');
+    expect(sent.query).toEqual({
+      status: 'missed',
+      from: '2026-11-19',
+      to: '2026-11-19',
+    });
+  });
+});
+
+// AC 1: a 2xx body that breaks the contract is a failed request.
+describe.each([
+  {
+    read: 'getState',
+    call: () => createApiClient().getState(),
+    missingField: { ...state, warnings: undefined },
+    wrongType: { ...state, nextDueAt: 1_700_000_000 },
+  },
+  {
+    read: 'getExercises',
+    call: () => createApiClient().getExercises(),
+    missingField: { exercises: [{ ...pushUps, active: undefined }] },
+    wrongType: { exercises: [{ ...pushUps, name: 42 }] },
+  },
+  {
+    read: 'getConfig',
+    call: () => createApiClient().getConfig(),
+    missingField: { ...config, snoozeMinutes: undefined },
+    wrongType: { ...config, skipReasons: 'tired' },
+  },
+  {
+    read: 'getMissedReminders',
+    call: () => createApiClient().getMissedReminders('2026-11-19'),
+    missingField: { reminders: missed.reminders },
+    wrongType: {
+      reminders: [{ ...missedReminderWith({}), scheduledFor: 'today' }],
+      total: 1,
+    },
+  },
+])(
+  'createApiClient().$read with a body that breaks the contract',
+  ({ call, missingField, wrongType }) => {
+    it('rejects as unreadable when a field is missing', async () => {
+      answeringJson(missingField);
+
+      expect((await failureOf(call())).failure).toEqual({ kind: 'unreadable' });
+    });
+
+    it('rejects as unreadable when a field has the wrong type', async () => {
+      answeringJson(wrongType);
+
+      expect((await failureOf(call())).failure).toEqual({ kind: 'unreadable' });
+    });
+
+    it('rejects as unreadable when the body is not JSON', async () => {
+      answeringText('<html>Bad gateway</html>');
+
+      expect((await failureOf(call())).failure).toEqual({ kind: 'unreadable' });
+    });
+
+    it('rejects as unreachable when the daemon cannot be reached', async () => {
+      vi.stubGlobal('fetch', () =>
+        Promise.reject(new TypeError('Failed to fetch')),
+      );
+
+      expect((await failureOf(call())).failure).toEqual({
+        kind: 'unreachable',
+      });
+    });
+
+    it("rejects with the daemon's code and message on an error status", async () => {
+      answeringJson(
+        { error: { code: 'internal_error', message: 'Something broke' } },
+        500,
+      );
+
+      expect((await failureOf(call())).failure).toEqual({
+        kind: 'daemon',
+        code: 'internal_error',
+        message: 'Something broke',
+      });
+    });
+  },
+);
+
+describe('createApiClient writes', () => {
+  const doneResponse = {
+    reminder: reminderWith({
+      status: 'done',
+      resolvedAt: isoFromLocalTime(10, 5),
+    }),
+    entries: [
+      {
+        id: '0a1b2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d',
+        exerciseId: pushUps.id,
+        amount: 15,
+        at: isoFromLocalTime(10, 5),
+        reminderId: OPEN_REMINDER_ID,
+      },
+    ],
+  };
+  const snoozeResponse = {
+    reminder: reminderWith({
+      status: 'snoozed',
+      snoozedUntil: isoFromLocalTime(10, 15),
+      snoozeCount: 1,
+    }),
+  };
+  const skipResponse = {
+    reminder: reminderWith({
+      status: 'skipped',
+      skipReason: 'tired',
+      resolvedAt: isoFromLocalTime(10, 5),
+    }),
+  };
+  const pauseResponse = { pause: { until: isoFromLocalTime(12, 30) } };
+
+  it('sends Done as POST /api/reminders/:id/done with {} and resolves with the parsed answer', async () => {
+    const fetchMock = answeringJson(doneResponse);
+
+    await expect(createApiClient().done(OPEN_REMINDER_ID)).resolves.toEqual(
+      doneResponse,
     );
 
-    await expect(createApiClient().getState()).rejects.toThrow();
+    expect(await sentRequest(fetchMock)).toEqual({
+      path: `/api/reminders/${OPEN_REMINDER_ID}/done`,
+      query: {},
+      method: 'POST',
+      contentType: 'application/json',
+      body: '{}',
+    });
   });
 
-  it('rejects when the daemon is unreachable', async () => {
+  it('sends Snooze as POST /api/reminders/:id/snooze with {} and resolves with the parsed answer', async () => {
+    const fetchMock = answeringJson(snoozeResponse);
+
+    await expect(createApiClient().snooze(OPEN_REMINDER_ID)).resolves.toEqual(
+      snoozeResponse,
+    );
+
+    expect(await sentRequest(fetchMock)).toEqual({
+      path: `/api/reminders/${OPEN_REMINDER_ID}/snooze`,
+      query: {},
+      method: 'POST',
+      contentType: 'application/json',
+      body: '{}',
+    });
+  });
+
+  it('sends Skip with a reason as POST /api/reminders/:id/skip with { reason }', async () => {
+    const fetchMock = answeringJson(skipResponse);
+
+    await expect(
+      createApiClient().skip(MISSED_REMINDER_ID, { reason: 'tired' }),
+    ).resolves.toEqual(skipResponse);
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe(`/api/reminders/${MISSED_REMINDER_ID}/skip`);
+    expect(sent.method).toBe('POST');
+    expect(sent.contentType).toBe('application/json');
+    expect(JSON.parse(sent.body ?? 'null')).toEqual({ reason: 'tired' });
+  });
+
+  it('sends Skip without a reason with the body {}', async () => {
+    const fetchMock = answeringJson(skipResponse);
+
+    await createApiClient().skip(OPEN_REMINDER_ID, {});
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.contentType).toBe('application/json');
+    expect(sent.body).toBe('{}');
+  });
+
+  it('sends a pause for minutes as POST /api/pause with { minutes }', async () => {
+    const fetchMock = answeringJson(pauseResponse);
+
+    await expect(createApiClient().pause({ minutes: 15 })).resolves.toEqual(
+      pauseResponse,
+    );
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/pause');
+    expect(sent.method).toBe('POST');
+    expect(sent.contentType).toBe('application/json');
+    expect(JSON.parse(sent.body ?? 'null')).toEqual({ minutes: 15 });
+  });
+
+  it('sends a pause until a time as POST /api/pause with { until }', async () => {
+    const fetchMock = answeringJson(pauseResponse);
+    const until = isoFromLocalTime(12, 30);
+
+    await createApiClient().pause({ until });
+
+    const sent = await sentRequest(fetchMock);
+    expect(JSON.parse(sent.body ?? 'null')).toEqual({ until });
+  });
+
+  it('sends Resume as POST /api/resume with {} and resolves on 204', async () => {
+    const fetchMock = answering(() => new Response(null, { status: 204 }));
+
+    await expect(createApiClient().resume()).resolves.toBeUndefined();
+
+    expect(await sentRequest(fetchMock)).toEqual({
+      path: '/api/resume',
+      query: {},
+      method: 'POST',
+      contentType: 'application/json',
+      body: '{}',
+    });
+  });
+
+  it.each([
+    {
+      write: 'done',
+      call: () => createApiClient().done(OPEN_REMINDER_ID),
+      broken: { reminder: doneResponse.reminder },
+    },
+    {
+      write: 'snooze',
+      call: () => createApiClient().snooze(OPEN_REMINDER_ID),
+      broken: { reminder: { ...snoozeResponse.reminder, status: 'asleep' } },
+    },
+    {
+      write: 'skip',
+      call: () => createApiClient().skip(OPEN_REMINDER_ID, {}),
+      broken: {},
+    },
+    {
+      write: 'pause',
+      call: () => createApiClient().pause({ minutes: 15 }),
+      broken: { pause: { until: 'half past twelve' } },
+    },
+  ])(
+    'rejects $write as unreadable when the answer breaks the contract',
+    async ({ call, broken }) => {
+      answeringJson(broken);
+
+      expect((await failureOf(call())).failure).toEqual({ kind: 'unreadable' });
+    },
+  );
+
+  it.each([
+    {
+      code: 'reminder_not_open',
+      status: 409,
+      message: 'The reminder is skipped',
+    },
+    {
+      code: 'no_suggestion',
+      status: 409,
+      message: 'The reminder has no suggestion to log',
+    },
+    {
+      code: 'exercise_archived',
+      status: 409,
+      message: 'The suggested exercise is archived',
+    },
+    {
+      code: 'limit_reached',
+      status: 409,
+      message: 'At most 50000 entries can be stored',
+    },
+    {
+      code: 'storage_error',
+      status: 500,
+      message: 'The data file could not be written',
+    },
+  ] as const)(
+    "rejects Done with the daemon's $code and message",
+    async ({ code, status, message }) => {
+      answeringJson({ error: { code, message } }, status);
+
+      expect(
+        (await failureOf(createApiClient().done(OPEN_REMINDER_ID))).failure,
+      ).toEqual({ kind: 'daemon', code, message });
+    },
+  );
+
+  it("rejects a pause with the daemon's 400 message", async () => {
+    answeringJson(
+      {
+        error: {
+          code: 'invalid_request',
+          message: 'until must be in the future',
+        },
+      },
+      400,
+    );
+
+    expect(
+      (await failureOf(createApiClient().pause({ minutes: 15 }))).failure,
+    ).toEqual({
+      kind: 'daemon',
+      code: 'invalid_request',
+      message: 'until must be in the future',
+    });
+  });
+
+  it("rejects Resume with the daemon's not_paused", async () => {
+    answeringJson(
+      { error: { code: 'not_paused', message: 'Reminders are not paused' } },
+      409,
+    );
+
+    expect((await failureOf(createApiClient().resume())).failure).toEqual({
+      kind: 'daemon',
+      code: 'not_paused',
+      message: 'Reminders are not paused',
+    });
+  });
+
+  it('rejects a write as unreachable when the daemon cannot be reached', async () => {
     vi.stubGlobal('fetch', () =>
       Promise.reject(new TypeError('Failed to fetch')),
     );
 
-    await expect(createApiClient().getState()).rejects.toThrow();
+    expect(
+      (await failureOf(createApiClient().snooze(OPEN_REMINDER_ID))).failure,
+    ).toEqual({ kind: 'unreachable' });
+  });
+
+  it('rejects an error status whose body is not an error body', async () => {
+    answeringText('<html>Bad gateway</html>', 502);
+
+    await failureOf(createApiClient().skip(OPEN_REMINDER_ID, {}));
   });
 });

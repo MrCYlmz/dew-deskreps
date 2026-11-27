@@ -18,6 +18,7 @@ export default defineConfig({
           name: 'web',
           include: ['web/test/**/*.test.{ts,tsx}'],
           environment: 'happy-dom',
+          setupFiles: ['@testing-library/jest-dom/vitest'],
         },
       },
     ],

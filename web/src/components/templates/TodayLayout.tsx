@@ -1,0 +1,51 @@
+import type { ComponentChildren } from 'preact';
+import { useRef } from 'preact/hooks';
+import { useFocusOnChange } from '../useFocusOnChange';
+
+interface TodayLayoutProps {
+  alerts: ComponentChildren;
+  warnings: ComponentChildren;
+  // The reminder card, the next reminder time, or nothing while paused.
+  cardPlace: ComponentChildren;
+  // Changes whenever the card place shows something else.
+  cardPlaceKey: string;
+  pause: ComponentChildren;
+  missed: ComponentChildren;
+  announcer: ComponentChildren;
+}
+
+const FOCUS_TARGET = '[tabindex="-1"]';
+
+export function TodayLayout({
+  alerts,
+  warnings,
+  cardPlace,
+  cardPlaceKey,
+  pause,
+  missed,
+  announcer,
+}: TodayLayoutProps) {
+  const pauseRef = useRef<HTMLDivElement | null>(null);
+  // When the card changes or goes with focus in it, focus moves to the card
+  // place's new heading; while paused without a card, the pause status stands
+  // in its place (UI draft §2.3 C, §4).
+  const cardPlaceRef = useFocusOnChange<HTMLDivElement>(
+    cardPlaceKey,
+    (place) =>
+      place.querySelector<HTMLElement>(FOCUS_TARGET) ??
+      pauseRef.current?.querySelector<HTMLElement>(FOCUS_TARGET) ??
+      null,
+  );
+  return (
+    <>
+      {alerts}
+      {warnings}
+      <div ref={cardPlaceRef} class="today-layout__card-place">
+        {cardPlace}
+      </div>
+      <div ref={pauseRef}>{pause}</div>
+      {missed}
+      {announcer}
+    </>
+  );
+}
