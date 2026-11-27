@@ -1824,6 +1824,18 @@ describe('stale and dismissed notifications (GH-4 AC 13, SR-13)', () => {
     expect(app.sound.plays).toBe(1);
   });
 
+  test('a notification that could not be shown leaves the reminder pending, the sound played and no warning (AC 9)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    app.notifier.last().finish();
+    await outcomeHandled(app);
+
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+    expect(app.sound.plays).toBe(1);
+    expect((await app.state()).warnings).toEqual([]);
+  });
+
   test('a dismissed notification is logged at info with the reminder id and no exercise data (AC 13, SR-19)', async () => {
     const app = await open();
     const fired = await fireFirst(app);

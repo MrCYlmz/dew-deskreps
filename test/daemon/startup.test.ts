@@ -1414,3 +1414,230 @@ describe('desktop notifications and sound (GH-4)', () => {
     await tab?.cancel();
   });
 });
+
+// GH-4 review fix round 1: B1 (no log line for a notification never shown or
+// ended by the stop), B2 (a hung child is killed with SIGKILL after a bounded
+// wait), B3 (no action once the stop has begun), B5 (AC 8 and AC 9 add no
+// state warning). The bounded wait is timed by the injected clock.
+
+describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
+  // GH-22: no_tab_connected comes 60 s after the start, before the first fire.
+  const NO_TAB = 'no_tab_connected';
+
+  async function firedDaemon(
+    options: StartOptions & { soundFile?: string } = {},
+  ): Promise<Started & { port: number; where: Folders; reminderId: string }> {
+    const where = await folders();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [exercise()] }));
+    if (options.soundFile !== undefined) {
+      await writeFile(options.soundFile, 'OggS', { mode: 0o600 });
+      await writeConfig(where, {
+        ...DEFAULT_CONFIG,
+        sound: { ...DEFAULT_CONFIG.sound, file: options.soundFile },
+      });
+    }
+    const started = await startLoaded(where, options);
+    await started.clock.runFor(60 * MINUTE);
+    await settle();
+    const { openReminder } = await stateOf(started.port);
+    if (openReminder === null) throw new Error('no reminder fired');
+    return { ...started, where, reminderId: openReminder.id };
+  }
+
+  async function stateOf(port: number): Promise<StateResponse> {
+    const response = await fetch(url(port, '/api/state'));
+    expect(response.status).toBe(200);
+    return StateResponseSchema.parse(await response.json());
+  }
+
+  async function warningsBesidesNoTab(port: number): Promise<string[]> {
+    return (await stateOf(port)).warnings
+      .map(({ code }) => code)
+      .filter((code) => code !== NO_TAB);
+  }
+
+  async function storedData(where: Folders): Promise<DataFile> {
+    return DataFileSchema.parse(
+      JSON.parse(await readFile(join(where.dataDir, 'data.json'), 'utf8')),
+    );
+  }
+
+  function infoLinesNaming(started: Started, reminderId: string): string[] {
+    return started.logger
+      .messages('info')
+      .filter((line) => line.includes(reminderId));
+  }
+
+  function soundFailureLines(started: Started): string[] {
+    return [
+      ...started.logger.messages('warn'),
+      ...started.logger.messages('error'),
+    ].filter((line) => line.includes('pw-play') || line.includes('sound'));
+  }
+
+  // After SIGTERM: moves the fake clock on in 1 s steps, up to `limitMs`,
+  // while the stop waits on it; resolves to the exit code.
+  async function stopWithin(
+    started: Started,
+    limitMs: number,
+  ): Promise<number> {
+    let exitedWith: number | undefined;
+    void started.run.exited.then((code) => {
+      exitedWith = code;
+    });
+    for (let ms = 0; ms < limitMs && exitedWith === undefined; ms += 1_000) {
+      await settle();
+      await started.clock.runFor(1_000);
+      await settle();
+    }
+    return started.run.exited;
+  }
+
+  describe('B1: the dismissal line only for a notification that was on screen (AC 13)', () => {
+    test('a dismissed notification is logged at info with the reminder id', async () => {
+      const started = await firedDaemon();
+
+      onlyOne(started.programs.notifications()).dismiss();
+      await settle();
+
+      expect(infoLinesNaming(started, started.reminderId)).toHaveLength(1);
+    });
+
+    test('with notify-send missing nothing is logged about a notification', async () => {
+      const where = await folders();
+      const toolPath = join(where.root, 'sound-only');
+      await mkdir(toolPath, { mode: 0o700 });
+      await executable(join(toolPath, 'pw-play'));
+      await writeDataFile(where.dataDir, dataFile({ exercises: [exercise()] }));
+      const started = await startLoaded(where, { toolPath });
+
+      await started.clock.runFor(60 * MINUTE);
+      await settle();
+
+      const { openReminder } = await stateOf(started.port);
+      expect(openReminder?.status).toBe('pending');
+      expect(infoLinesNaming(started, openReminder?.id ?? '')).toEqual([]);
+    });
+
+    test('a notify-send that fails at fire is no dismissal', async () => {
+      const programs = new FakePrograms((file, args) =>
+        args.includes('--wait')
+          ? { kind: 'exited', code: 1, stdout: '' }
+          : answersVersion('0.8.3')(file, args),
+      );
+      const started = await firedDaemon({ programs });
+
+      expect(infoLinesNaming(started, started.reminderId)).toEqual([]);
+    });
+
+    test('a notification and a sound ended by the stop log no dismissal and no sound failure', async () => {
+      const started = await firedDaemon();
+      await started.programs.until(() => started.programs.sounds().length >= 1);
+
+      started.process.emit('SIGTERM');
+      await started.run.exited;
+
+      expect(infoLinesNaming(started, started.reminderId)).toEqual([]);
+      expect(soundFailureLines(started)).toEqual([]);
+    });
+  });
+
+  describe('B2: a hung child at the stop (AC 16)', () => {
+    test('a notify-send that ignores SIGINT is killed with SIGKILL and the stop completes', async () => {
+      const started = await firedDaemon();
+      const notification = onlyOne(started.programs.notifications());
+      notification.hangs = true;
+
+      started.process.emit('SIGTERM');
+      const code = await stopWithin(started, 10_000);
+
+      expect(code).toBe(0);
+      expect(notification.signals[0]).toBe('SIGINT');
+      expect(notification.signals).toContain('SIGKILL');
+      expect(started.programs.started.filter(({ ended }) => !ended)).toEqual(
+        [],
+      );
+    });
+
+    test('a hung sound player is killed with SIGKILL and the stop completes', async () => {
+      const started = await firedDaemon();
+      await started.programs.until(() => started.programs.sounds().length >= 1);
+      const player = onlyOne(started.programs.sounds());
+      player.hangs = true;
+
+      started.process.emit('SIGTERM');
+      const code = await stopWithin(started, 10_000);
+
+      expect(code).toBe(0);
+      expect(player.signals).toContain('SIGKILL');
+    });
+
+    test('a child that ends on SIGINT gets no SIGKILL', async () => {
+      const started = await firedDaemon();
+      const notification = onlyOne(started.programs.notifications());
+
+      started.process.emit('SIGTERM');
+      const code = await stopWithin(started, 10_000);
+
+      expect(code).toBe(0);
+      expect(notification.signals).toEqual(['SIGINT']);
+    });
+  });
+
+  describe('B3: an action once the stop has begun (AC 16)', () => {
+    test.each(['done', 'snooze', 'skip', 'default'])(
+      '%s changes nothing',
+      async (action) => {
+        const started = await firedDaemon();
+        const notification = onlyOne(started.programs.notifications());
+        notification.hangs = true;
+        const hintsBefore = started.programs.hints().length;
+        const before = await storedData(started.where);
+
+        // In the same turn as the signal: before the stop has closed anything.
+        started.process.emit('SIGTERM');
+        notification.choose(action);
+        await stopWithin(started, 10_000);
+
+        expect(await storedData(started.where)).toEqual(before);
+        expect(started.programs.hints()).toHaveLength(hintsBefore);
+      },
+    );
+  });
+
+  describe('B5: failures that add no state warning (AC 8, AC 9)', () => {
+    test('a notify-send failing at fire: the reminder stays pending, the sound plays, no warning (AC 9)', async () => {
+      const programs = new FakePrograms((file, args) =>
+        args.includes('--wait')
+          ? { kind: 'exited', code: 1, stdout: '' }
+          : answersVersion('0.8.3')(file, args),
+      );
+      const started = await firedDaemon({ programs });
+      await programs.until(() => programs.sounds().length >= 1);
+      await settle();
+
+      expect((await stateOf(started.port)).openReminder?.status).toBe(
+        'pending',
+      );
+      expect(programs.sounds()).toHaveLength(1);
+      expect(await warningsBesidesNoTab(started.port)).toEqual([]);
+    });
+
+    test('a sound player failing on an existing file: no warning and no retry (AC 8)', async () => {
+      const programs = new FakePrograms((file, args) =>
+        file.endsWith('/pw-play')
+          ? { kind: 'exited', code: 1, stdout: '' }
+          : answersVersion('0.8.3')(file, args),
+      );
+      const root = await makeTempDir();
+      roots.push(root);
+      const soundFile = join(root, 'mine.oga');
+      const started = await firedDaemon({ programs, soundFile });
+      await programs.until(() => programs.sounds().length >= 1);
+      await settle();
+
+      expect(onlyOne(programs.sounds()).args.at(-1)).toBe(soundFile);
+      expect(await warningsBesidesNoTab(started.port)).toEqual([]);
+    });
+  });
+});

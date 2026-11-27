@@ -51,12 +51,17 @@ export class StartedProgram implements ProgramRun {
     return this.args.includes('--wait');
   }
 
+  // A hung program: every signal but SIGKILL is recorded and ignored.
+  hangs = false;
+
   // notify-send --wait closes its notification on SIGINT and exits with 0,
-  // printing no action (SPEC §5, GH-4 spike); other signals end a program.
+  // printing no action (SPEC §5, GH-4 spike); a signal ends any other
+  // program as signalled.
   kill(signal: NodeJS.Signals): void {
     this.signals.push(signal);
+    if (this.hangs && signal !== 'SIGKILL') return;
     this.end(
-      signal === 'SIGINT'
+      signal === 'SIGINT' && this.name === 'notify-send'
         ? { kind: 'exited', code: 0, stdout: '' }
         : { kind: 'signalled', signal, stdout: '' },
     );
