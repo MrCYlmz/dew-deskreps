@@ -1,7 +1,11 @@
 import { cleanup, screen, waitFor, within } from '@testing-library/preact';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DoneResponse, Reminder } from '../../../../src/api/contract';
+import type {
+  DoneResponse,
+  Reminder,
+  SkipResponse,
+} from '../../../../src/api/contract';
 import {
   daemonError,
   daemonUnreachable,
@@ -354,6 +358,62 @@ describe('Missed reminder actions (AC 16, 8)', () => {
         'Couldn’t skip. The data file could not be written.',
         missedItem(0),
       ),
+    ).toBeInTheDocument();
+  });
+
+  it('clears a failed Done inside the item when Done is pressed again, while the retry is in flight', async () => {
+    const user = userEvent.setup();
+    const daemon = withMissed([pushUpsAt1032]);
+    daemon.api.done
+      .mockRejectedValueOnce(daemonUnreachable())
+      .mockReturnValueOnce(deferred<DoneResponse>().promise);
+    await renderToday(daemon);
+
+    await user.click(button('Done, 10:32 reminder'));
+    await findAlertWithText(
+      'Couldn’t log it. Can’t reach the daemon. Check that DeskReps is running, then try again.',
+      missedItem(0),
+    );
+
+    await user.click(button('Done, 10:32 reminder'));
+
+    await waitFor(() => {
+      expect(daemon.api.done).toHaveBeenCalledTimes(2);
+    });
+    expect(within(missedItem(0)).queryAllByRole('alert')).toEqual([]);
+    expect(
+      within(missedItem(0)).getByText('Push-ups: 15 reps'),
+    ).toBeInTheDocument();
+  });
+
+  it('clears a failed Done inside the item when a skip with a reason starts on it', async () => {
+    const user = userEvent.setup();
+    const daemon = withMissed([pushUpsAt1032]);
+    daemon.api.done.mockRejectedValue(
+      daemonError('exercise_archived', 'The suggested exercise is archived'),
+    );
+    daemon.api.skip.mockReturnValue(deferred<SkipResponse>().promise);
+    await renderToday(daemon);
+
+    await user.click(button('Done, 10:32 reminder'));
+    await findAlertWithText(
+      'Couldn’t log it. The suggested exercise is archived.',
+      missedItem(0),
+    );
+
+    await user.click(button('Skip, 10:32 reminder'));
+    await user.click(
+      within(skipPicker(missedItem(0))).getByRole('button', {
+        name: 'tired',
+      }),
+    );
+
+    await waitFor(() => {
+      expect(daemon.api.skip).toHaveBeenCalledTimes(1);
+    });
+    expect(within(missedItem(0)).queryAllByRole('alert')).toEqual([]);
+    expect(
+      within(missedItem(0)).getByText('Push-ups: 15 reps'),
     ).toBeInTheDocument();
   });
 

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   DoneResponse,
   Reminder,
+  SkipResponse,
   SnoozeResponse,
 } from '../../../../src/api/contract';
 import {
@@ -741,6 +742,81 @@ describe('Reminder card errors (AC 10)', () => {
     expect(alertTexts()).not.toContain(
       'Couldn’t log it. The reminder is skipped.',
     );
+  });
+
+  it('clears a failed Done when Done is pressed again, while the retry is in flight', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    daemon.api.done
+      .mockRejectedValueOnce(daemonUnreachable())
+      .mockReturnValueOnce(deferred<DoneResponse>().promise);
+    await renderToday(daemon);
+
+    await user.click(button('Done'));
+    const card = cardRegion('Time to move');
+    await findAlertWithText(
+      'Couldn’t log it. Can’t reach the daemon. Check that DeskReps is running, then try again.',
+      card,
+    );
+
+    await user.click(button('Done'));
+
+    await waitFor(() => {
+      expect(daemon.api.done).toHaveBeenCalledTimes(2);
+    });
+    expect(alertTexts(card)).toEqual([]);
+    expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
+    expect(button('Done')).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('clears a failed Done when Snooze starts on the same card', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    daemon.api.done.mockRejectedValue(
+      daemonError('limit_reached', 'At most 50000 entries can be stored'),
+    );
+    daemon.api.snooze.mockReturnValue(deferred<SnoozeResponse>().promise);
+    await renderToday(daemon);
+
+    await user.click(button('Done'));
+    const card = cardRegion('Time to move');
+    await findAlertWithText(
+      'Couldn’t log it. At most 50000 entries can be stored.',
+      card,
+    );
+
+    await user.click(button('Snooze 10 min'));
+
+    await waitFor(() => {
+      expect(daemon.api.snooze).toHaveBeenCalledTimes(1);
+    });
+    expect(alertTexts(card)).toEqual([]);
+    expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
+  });
+
+  it('clears a failed snooze when a skip with a reason starts on the same card', async () => {
+    const user = userEvent.setup();
+    const daemon = withOpenReminder({});
+    daemon.api.snooze.mockRejectedValue(
+      daemonError('reminder_not_open', 'The reminder is skipped'),
+    );
+    daemon.api.skip.mockReturnValue(deferred<SkipResponse>().promise);
+    await renderToday(daemon);
+
+    await user.click(button('Snooze 10 min'));
+    const card = cardRegion('Time to move');
+    await findAlertWithText('Couldn’t snooze. The reminder is skipped.', card);
+
+    await user.click(button('Skip'));
+    await user.click(
+      within(skipPicker()).getByRole('button', { name: 'tired' }),
+    );
+
+    await waitFor(() => {
+      expect(daemon.api.skip).toHaveBeenCalledTimes(1);
+    });
+    expect(alertTexts(card)).toEqual([]);
+    expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
   });
 });
 
