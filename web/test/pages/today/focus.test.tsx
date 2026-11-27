@@ -459,6 +459,21 @@ describe('Focus after a pause action (AC 20, UI draft §4)', () => {
     });
   });
 
+  it('moves focus to the pause status after the user’s own pause leaves the end as it was', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ state: pausedUntil1230 });
+    await renderToday(daemon);
+
+    await user.type(within(pauseSection()).getByLabelText('Until'), '12:30');
+    await actionChangesState(daemon, pausedUntil1230, () =>
+      user.click(button('Pause until time')),
+    );
+
+    await waitFor(() => {
+      expect(focusedText()).toBe('Paused until 12:30');
+    });
+  });
+
   it('takes no focus for another client’s pause change after the user’s own pause left the end as it was', async () => {
     const user = userEvent.setup();
     const daemon = fakeDaemon({ state: pausedUntil1230 });
