@@ -18,12 +18,12 @@ export default defineConfig(
     },
   },
   {
-    files: ['web/**/*.{ts,tsx}'],
+    files: ['web/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}'],
     plugins: { sr23: dataAsText },
     rules: { 'sr23/data-as-text': 'error' },
   },
   {
-    files: ['**/*.js'],
+    files: ['**/*.{js,jsx,mjs,cjs}'],
     extends: [tseslint.configs.disableTypeChecked],
   },
   prettier,
