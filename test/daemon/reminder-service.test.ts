@@ -37,9 +37,12 @@ import {
   writeDataFile,
 } from '../helpers/data-file.js';
 import { FakeClock } from '../helpers/fake-clock.js';
+import { FakeNotifier, FakeSoundPlayer } from '../helpers/fake-desktop.js';
+import { RecordingLogger } from '../helpers/recording-logger.js';
 import {
   changedKinds,
   connectTab,
+  settle,
   stateEvents,
   type EventStream,
   type SentEvent,
@@ -1291,6 +1294,9 @@ describe('marking the open reminders missed (AC 14, FR-27)', () => {
       config: () => testConfig,
       startedAt: startup,
       events: createEventHub({ clock }),
+      notifier: new FakeNotifier(),
+      sound: new FakeSoundPlayer(),
+      logger: new RecordingLogger(),
     });
     return {
       service,
@@ -1491,5 +1497,575 @@ describe('events of pause changes (AC 16)', () => {
     expect(instant(sent?.openReminder?.firedAt)).toBe(
       minutesAfter(sessionStart, 90).getTime(),
     );
+  });
+});
+
+// GH-4 ACs 6 and 10–15: the notification and sound of a fire, the actions
+// chosen on the notification and its lifecycle (FR-4, FR-7–FR-11, FR-28,
+// SR-13), at the Notifier and SoundPlayer ports.
+
+// The service acts on a notification's outcome once its promise settles:
+// let that run, and any write it started finish.
+async function outcomeHandled(app: TestApp): Promise<void> {
+  await settle();
+  await app.repository.settled();
+  await settle();
+}
+
+async function fireFirst(app: TestApp): Promise<Reminder> {
+  await tickAt(app, firstDue);
+  await settle();
+  return openReminder(app);
+}
+
+async function storedReminder(app: TestApp, id: string): Promise<Reminder> {
+  const found = (await app.stored()).reminders.find(
+    (stored) => stored.id === id,
+  );
+  if (found === undefined) throw new Error(`reminder ${id} is not stored`);
+  return found;
+}
+
+async function changeExercise(
+  app: TestApp,
+  change: (exercises: DataFile['exercises']) => DataFile['exercises'],
+): Promise<void> {
+  await app.repository.update((data) => ({
+    ...data,
+    exercises: change(data.exercises),
+  }));
+}
+
+describe('a fire shows a notification and plays the sound (GH-4 AC 6, FR-7)', () => {
+  test('the first fire shows one notification with the usable suggestion and the snoozeMinutes it fired with, and plays the sound once', async () => {
+    const app = await open();
+
+    await fireFirst(app);
+
+    expect(app.notifier.shown.map(({ notice }) => notice)).toEqual([
+      {
+        suggestion: { exerciseName: 'Push-ups', amount: 15, unit: 'reps' },
+        snoozeMinutes: 10,
+      },
+    ]);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('the suggestion carries the unit of its exercise', async () => {
+    const plank = exercise({
+      name: 'Plank',
+      unit: 'seconds',
+      defaultTarget: 45,
+    });
+    const app = await open({ data: dataFile({ exercises: [plank] }) });
+
+    await fireFirst(app);
+
+    expect(app.notifier.last().notice.suggestion).toEqual({
+      exerciseName: 'Plank',
+      amount: 45,
+      unit: 'seconds',
+    });
+  });
+
+  test('with no suggestion the notification has none, so no Done (FR-8)', async () => {
+    const app = await open({ data: dataFile() });
+
+    await fireFirst(app);
+
+    expect(app.notifier.last().notice).toEqual({
+      suggestion: undefined,
+      snoozeMinutes: 10,
+    });
+  });
+
+  test('the snoozeMinutes of the config at the fire', async () => {
+    const app = await open({ config: { ...testConfig, snoozeMinutes: 25 } });
+
+    await fireFirst(app);
+
+    expect(app.notifier.last().notice.snoozeMinutes).toBe(25);
+  });
+
+  test('a tick before the due time shows nothing and plays nothing', async () => {
+    const app = await open();
+
+    await tickAt(app, new Date(firstDue.getTime() - 15_000));
+    await settle();
+
+    expect(app.notifier.shown).toEqual([]);
+    expect(app.sound.plays).toBe(0);
+  });
+
+  test('later ticks while the reminder stays pending show nothing more', async () => {
+    const app = await open();
+    await fireFirst(app);
+
+    await tickAt(app, minutesAfter(firstDue, 1));
+    await tickAt(app, minutesAfter(firstDue, 30));
+    await settle();
+
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('a re-fire after a snooze shows a new notification and plays the sound again', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await app.reminders.snooze(fired.id);
+
+    await tickAt(app, minutesAfter(firstDue, 10));
+    await settle();
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().open).toBe(true);
+    expect(app.sound.plays).toBe(2);
+  });
+
+  test('the re-fire keeps the snoozeMinutes the reminder fired with, not a changed config (FR-28)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    app.setConfig({ ...testConfig, snoozeMinutes: 25 });
+    await app.reminders.snooze(fired.id);
+
+    await tickAt(app, minutesAfter(firstDue, 10));
+    await settle();
+
+    expect(app.notifier.last().notice.snoozeMinutes).toBe(10);
+  });
+
+  test('a suggested exercise archived during the snooze leaves the re-fire without a suggestion', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await app.reminders.snooze(fired.id);
+    await changeExercise(app, (exercises) =>
+      exercises.map((stored) =>
+        stored.id === pushUps.id ? { ...stored, active: false } : stored,
+      ),
+    );
+
+    await tickAt(app, minutesAfter(firstDue, 10));
+    await settle();
+
+    expect(app.notifier.last().notice.suggestion).toBeUndefined();
+  });
+
+  test('a suggested exercise deleted during the snooze leaves the re-fire without a suggestion', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await app.reminders.snooze(fired.id);
+    await changeExercise(app, (exercises) =>
+      exercises.filter((stored) => stored.id !== pushUps.id),
+    );
+
+    await tickAt(app, minutesAfter(firstDue, 10));
+    await settle();
+
+    expect(app.notifier.last().notice.suggestion).toBeUndefined();
+  });
+
+  test('a suggested exercise disabled during the snooze is still usable (A2)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await app.reminders.snooze(fired.id);
+    await changeExercise(app, (exercises) =>
+      exercises.map((stored) =>
+        stored.id === pushUps.id ? { ...stored, disabled: true } : stored,
+      ),
+    );
+
+    await tickAt(app, minutesAfter(firstDue, 10));
+    await settle();
+
+    expect(app.notifier.last().notice.suggestion).toEqual({
+      exerciseName: 'Push-ups',
+      amount: 15,
+      unit: 'reps',
+    });
+  });
+});
+
+describe('actions chosen on the notification (GH-4 ACs 10–12)', () => {
+  test('Done resolves the reminder as POST done does, logging the suggestion (FR-8)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    app.notifier.last().finish('done');
+    await outcomeHandled(app);
+
+    const stored = await app.stored();
+    expect(stored.reminders.find(({ id }) => id === fired.id)?.status).toBe(
+      'done',
+    );
+    expect(
+      stored.entries.map(({ exerciseId, amount, reminderId }) => ({
+        exerciseId,
+        amount,
+        reminderId,
+      })),
+    ).toEqual([{ exerciseId: pushUps.id, amount: 15, reminderId: fired.id }]);
+  });
+
+  test('Done after the exercise was archived changes nothing and is logged (A23)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await changeExercise(app, (exercises) =>
+      exercises.map((stored) =>
+        stored.id === pushUps.id ? { ...stored, active: false } : stored,
+      ),
+    );
+
+    app.notifier.last().finish('done');
+    await outcomeHandled(app);
+
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+    expect((await app.stored()).entries).toEqual([]);
+    expect(
+      app.logger.lines.some(({ message }) =>
+        message.includes('exercise_archived'),
+      ),
+    ).toBe(true);
+  });
+
+  test('Done after the exercise was deleted changes nothing and is logged (A23)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await changeExercise(app, (exercises) =>
+      exercises.filter((stored) => stored.id !== pushUps.id),
+    );
+
+    app.notifier.last().finish('done');
+    await outcomeHandled(app);
+
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+    expect((await app.stored()).entries).toEqual([]);
+    expect(
+      app.logger.lines.some(({ message }) => message.includes('no_suggestion')),
+    ).toBe(true);
+  });
+
+  test('Snooze snoozes the reminder for the snoozeMinutes it fired with (FR-10)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    app.notifier.last().finish('snooze');
+    await outcomeHandled(app);
+
+    const stored = await storedReminder(app, fired.id);
+    expect(stored.status).toBe('snoozed');
+    expect(stored.snoozeCount).toBe(1);
+    expect(instant(stored.snoozedUntil)).toBe(
+      minutesAfter(firstDue, 10).getTime(),
+    );
+  });
+
+  test('Skip skips the reminder without a reason (FR-11)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    app.notifier.last().finish('skip');
+    await outcomeHandled(app);
+
+    const stored = await storedReminder(app, fired.id);
+    expect(stored.status).toBe('skipped');
+    expect(stored.skipReason).toBeUndefined();
+  });
+
+  test('a body click with tabs connected opens the log form for the reminder in every tab (FR-9)', async () => {
+    const app = await open();
+    const first = await connectTab(app);
+    const second = await connectTab(app);
+    const fired = await fireFirst(app);
+    await first.eventsSoFar();
+    await second.eventsSoFar();
+
+    app.notifier.last().finish('default');
+    await outcomeHandled(app);
+
+    for (const stream of [first, second]) {
+      const opened = (await stream.eventsSoFar()).flatMap((event) =>
+        event.name === 'openLogForm' ? [event.data] : [],
+      );
+      expect(opened).toEqual([{ reminderId: fired.id }]);
+    }
+    expect(app.notifier.noTabHints).toBe(0);
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+  });
+
+  test('a body click with no tab connected shows the no-tab hint and sets no_tab_connected (A31)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+
+    app.notifier.last().finish('default');
+    await outcomeHandled(app);
+
+    expect(app.notifier.noTabHints).toBe(1);
+    expect((await app.state()).warnings.map(({ code }) => code)).toContain(
+      'no_tab_connected',
+    );
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+  });
+});
+
+describe('stale and dismissed notifications (GH-4 AC 13, SR-13)', () => {
+  test('a dismissed notification changes nothing and none is shown again before the next fire', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    const before = await storedReminder(app, fired.id);
+
+    app.notifier.last().finish();
+    await outcomeHandled(app);
+    await tickAt(app, minutesAfter(firstDue, 1));
+    await tickAt(app, minutesAfter(firstDue, 45));
+    await settle();
+
+    expect(await storedReminder(app, fired.id)).toEqual(before);
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('an action from a notification closed because the reminder was skipped in the web UI changes nothing', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await app.reminders.skip(fired.id);
+
+    app.notifier.last().finish('done');
+    await outcomeHandled(app);
+
+    expect((await storedReminder(app, fired.id)).status).toBe('skipped');
+    expect((await app.stored()).entries).toEqual([]);
+  });
+
+  test('an action from a notification replaced by a re-fire changes nothing', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    const replaced = app.notifier.last();
+    await app.reminders.snooze(fired.id);
+    await tickAt(app, minutesAfter(firstDue, 10));
+    await settle();
+
+    replaced.finish('skip');
+    await outcomeHandled(app);
+
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+  });
+
+  test('an action from a notification the pause closed changes nothing, though the reminder is still pending', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await pauseFor(app, 30);
+
+    app.notifier.last().finish('done');
+    await outcomeHandled(app);
+
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+    expect((await app.stored()).entries).toEqual([]);
+  });
+
+  test('a body click from a closed notification opens no log form and shows no hint', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await app.reminders.skip(fired.id);
+
+    app.notifier.last().finish('default');
+    await outcomeHandled(app);
+
+    expect(app.notifier.noTabHints).toBe(0);
+    expect((await app.state()).warnings).toEqual([]);
+  });
+});
+
+// Ways a pending reminder leaves pending outside its notification.
+const leavingPending: [
+  string,
+  (app: TestApp, id: string) => Promise<unknown>,
+][] = [
+  ['done in the web UI', (app, id) => app.reminders.done(id)],
+  ['skipped in the web UI', (app, id) => app.reminders.skip(id)],
+  ['snoozed in the web UI', (app, id) => app.reminders.snooze(id)],
+  [
+    'resolved by an entry without a reminderId (FR-6)',
+    (app) =>
+      app.reminders.log({ entries: [{ exerciseId: pullUps.id, amount: 5 }] }),
+  ],
+  [
+    'resolved by an entry with its reminderId',
+    (app, id) =>
+      app.reminders.log({
+        entries: [{ exerciseId: pullUps.id, amount: 5 }],
+        reminderId: id,
+      }),
+  ],
+];
+
+describe('the notification closes when the reminder leaves pending (GH-4 AC 14)', () => {
+  test.each(leavingPending)('%s', async (_path, leave) => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    app.clock.set(minutesAfter(firstDue, 2));
+
+    await leave(app, fired.id);
+    await settle();
+
+    expect(app.notifier.last().closed).toBe(true);
+    expect(app.notifier.open()).toEqual([]);
+  });
+
+  test('missed after a long sleep (FR-5)', async () => {
+    const app = await open();
+    await fireFirst(app);
+    app.clock.advance(90 * MINUTE);
+
+    await app.reminders.wake(90 * MINUTE);
+    await settle();
+
+    expect(app.notifier.last().closed).toBe(true);
+  });
+
+  test('a short sleep leaves it open', async () => {
+    const app = await open();
+    await fireFirst(app);
+    app.clock.advance(5 * MINUTE);
+
+    await app.reminders.wake(5 * MINUTE);
+    await settle();
+
+    expect(app.notifier.last().open).toBe(true);
+  });
+
+  test('resolving a missed reminder leaves the open one notified (FR-28, A4)', async () => {
+    const earlier = reminder({
+      scheduledFor: '2026-11-19T07:00:00.000Z',
+      fireTime: '2026-11-19T07:00:00.000Z',
+      status: 'missed',
+      missedAt: '2026-11-19T07:20:00.000Z',
+    });
+    const app = await open({
+      data: dataFile({ exercises: [pushUps, pullUps], reminders: [earlier] }),
+    });
+    await fireFirst(app);
+
+    await app.reminders.skip(earlier.id);
+    await settle();
+
+    expect(app.notifier.last().open).toBe(true);
+  });
+
+  test('at most one notification is open at any time, across fire, snooze, re-fire, pause and resume', async () => {
+    const app = await open();
+    const openCounts: number[] = [];
+    const fired = await fireFirst(app);
+    openCounts.push(app.notifier.open().length);
+    await app.reminders.snooze(fired.id);
+    openCounts.push(app.notifier.open().length);
+    await tickAt(app, minutesAfter(firstDue, 10));
+    await settle();
+    openCounts.push(app.notifier.open().length);
+    await pauseFor(app, 30);
+    await settle();
+    openCounts.push(app.notifier.open().length);
+    app.clock.set(minutesAfter(firstDue, 15));
+    await resume(app);
+    await settle();
+    openCounts.push(app.notifier.open().length);
+
+    expect(openCounts).toEqual([1, 0, 1, 0, 1]);
+  });
+});
+
+describe('pause and resume (GH-4 AC 15, FR-4)', () => {
+  test('a pause closes the open notification at once', async () => {
+    const app = await open();
+    await fireFirst(app);
+
+    await pauseFor(app, 30);
+    await settle();
+
+    expect(app.notifier.last().closed).toBe(true);
+  });
+
+  test('while paused a due reminder shows nothing and plays nothing', async () => {
+    const app = await open();
+    app.clock.set(minutesAfter(sessionStart, 50));
+    await pauseFor(app, 60);
+
+    await tickAt(app, firstDue);
+    await tickAt(app, minutesAfter(firstDue, 30));
+    await settle();
+
+    expect(app.notifier.shown).toEqual([]);
+    expect(app.sound.plays).toBe(0);
+  });
+
+  test('a resume re-fires the open pending reminder with a new notification and sound', async () => {
+    const app = await open();
+    await fireFirst(app);
+    await pauseFor(app, 30);
+    app.clock.set(minutesAfter(firstDue, 10));
+
+    await resume(app);
+    await settle();
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().open).toBe(true);
+    expect(app.notifier.last().notice).toEqual({
+      suggestion: { exerciseName: 'Push-ups', amount: 15, unit: 'reps' },
+      snoozeMinutes: 10,
+    });
+    expect(app.sound.plays).toBe(2);
+  });
+
+  test('reaching until re-fires the open pending reminder with a new notification and sound', async () => {
+    const app = await open();
+    await fireFirst(app);
+    await pauseFor(app, 30);
+
+    await tickAt(app, minutesAfter(firstDue, 30));
+    await settle();
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().open).toBe(true);
+    expect(app.sound.plays).toBe(2);
+  });
+
+  test('a snoozed reminder whose snoozedUntil passed during the pause fires at resume', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await app.reminders.snooze(fired.id);
+    await pauseFor(app, 30);
+    app.clock.set(minutesAfter(firstDue, 20));
+
+    await resume(app);
+    await settle();
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.last().open).toBe(true);
+    expect(app.sound.plays).toBe(2);
+  });
+
+  test('a snoozed reminder whose snoozedUntil is still ahead does not fire at resume', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await app.reminders.snooze(fired.id);
+    await pauseFor(app, 30);
+    app.clock.set(minutesAfter(firstDue, 5));
+
+    await resume(app);
+    await settle();
+
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('a resume with no open reminder shows nothing', async () => {
+    const app = await open();
+    await pauseFor(app, 30);
+    app.clock.set(minutesAfter(sessionStart, 10));
+
+    await resume(app);
+    await settle();
+
+    expect(app.notifier.shown).toEqual([]);
+    expect(app.sound.plays).toBe(0);
   });
 });
