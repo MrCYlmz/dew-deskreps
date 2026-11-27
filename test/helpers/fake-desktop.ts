@@ -12,6 +12,8 @@ import type {
 export class FakeNotification implements OpenNotification {
   readonly notice: ReminderNotice;
   readonly outcome: Promise<NotificationAction | undefined>;
+  // On screen unless a test sets it false: notify-send missing or failing.
+  shown = true;
   #resolve: (action: NotificationAction | undefined) => void;
   #closed = false;
   #finished = false;

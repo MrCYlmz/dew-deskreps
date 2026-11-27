@@ -58,6 +58,9 @@ export interface OpenNotification {
   // rejects. An action can still arrive after close(): the caller ignores it
   // (SR-13).
   readonly outcome: Promise<NotificationAction | undefined>;
+  // False when it never reached the screen: no usable notify-send, a start
+  // that failed or a non-zero exit (SPEC §5). Known once `outcome` settled.
+  readonly shown: boolean;
   close(): void;
 }
 

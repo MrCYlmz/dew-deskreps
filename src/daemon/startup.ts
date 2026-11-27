@@ -1,7 +1,7 @@
 import type { EventEmitter } from 'node:events';
 
 import { createEventHub, type EventHub } from '../api/sse.js';
-import { STOP_WRITE_WAIT_MS } from '../config.js';
+import { CHILD_STOP_WAIT_MS, STOP_WRITE_WAIT_MS } from '../config.js';
 import { escapeControlCharacters } from '../domain/issues.js';
 import type { Clock, Logger, Repository } from '../domain/ports.js';
 import { createNotifier } from '../notify/notifier.js';
@@ -96,14 +96,22 @@ async function run(
   reportBound: (port: number) => void,
 ): Promise<number> {
   const stopRequested = Promise.withResolvers<StopReason>();
+  // Set once the reminder service exists.
+  let beginStop: (() => void) | undefined;
+  // AC 16: in the same turn as the signal, so a notification action that
+  // arrives with it is ignored.
+  const requestStop = (reason: StopReason) => {
+    beginStop?.();
+    stopRequested.resolve(reason);
+  };
   const onSignal = () => {
-    stopRequested.resolve({ kind: 'signal' });
+    requestStop({ kind: 'signal' });
   };
   const onException = () => {
-    stopRequested.resolve({ kind: 'crash', event: 'uncaught exception' });
+    requestStop({ kind: 'crash', event: 'uncaught exception' });
   };
   const onRejection = () => {
-    stopRequested.resolve({ kind: 'crash', event: 'unhandled rejection' });
+    requestStop({ kind: 'crash', event: 'unhandled rejection' });
   };
   daemonProcess.on('SIGTERM', onSignal);
   daemonProcess.on('SIGINT', onSignal);
@@ -123,6 +131,16 @@ async function run(
 
   // No child program outlives the daemon (SPEC §5 lifecycle).
   const programs = groupPrograms(toolOptions.run);
+  // AC 16: SIGINT closes a notification; a child that ignores it is killed.
+  async function endPrograms(): Promise<void> {
+    if (await within(clock, CHILD_STOP_WAIT_MS, programs.interruptAll())) {
+      return;
+    }
+    logger.warn(
+      `a child program did not end within ${String(CHILD_STOP_WAIT_MS)} ms of SIGINT; killing it`,
+    );
+    await programs.killAll();
+  }
 
   // What a failed start must undo.
   const taken: { lock: boolean; daemon?: BoundDaemon } = { lock: false };
@@ -215,6 +233,9 @@ async function run(
       sound,
       logger,
     });
+    beginStop = () => {
+      reminders.beginStop();
+    };
     // FR-27: before a held request is answered and before the first tick.
     // Its state event reaches nobody (AC 16): the hub has no client and no
     // state reader until `daemon.serve`.
@@ -244,7 +265,7 @@ async function run(
       taken.daemon.closeConnections();
       await taken.daemon.stop().catch(() => undefined);
     }
-    await programs.stopAll();
+    await endPrograms();
     if (taken.lock) await release();
     removeListeners();
     return 1;
@@ -276,7 +297,7 @@ async function run(
   }
   daemon.closeConnections();
   // The open notification closes with its notify-send (SPEC §5).
-  await programs.stopAll();
+  await endPrograms();
   await closed;
   await release();
   removeListeners();

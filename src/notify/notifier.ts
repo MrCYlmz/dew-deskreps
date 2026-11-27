@@ -40,6 +40,7 @@ const ACTIONS: readonly NotificationAction[] = [
 
 const NOT_SHOWN: OpenNotification = {
   outcome: Promise.resolve(undefined),
+  shown: false,
   close() {
     // Nothing is on screen.
   },
@@ -70,16 +71,21 @@ export function createNotifier({
         { env: NOTIFY_ENV },
       );
       let closed = false;
+      let shown = true;
       return {
         outcome: program.exit.then((exit) => {
           // Ended by close(): whatever it reports is no outcome.
           if (closed) return undefined;
-          if (exit.kind !== 'exited' || exit.code !== 0) {
+          if (failed(exit)) {
+            shown = false;
             logger.warn(`notify-send failed: ${describeExit(exit)}`);
             return undefined;
           }
-          return chosenAction(exit);
+          return exit.kind === 'exited' ? chosenAction(exit) : undefined;
         }),
+        get shown() {
+          return shown;
+        },
         close() {
           closed = true;
           // notify-send closes its notification itself on SIGINT (SPEC §5).
@@ -104,7 +110,7 @@ export function createNotifier({
         { timeoutMs: CHILD_TIMEOUT_MS, env: NOTIFY_ENV },
       );
       void program.exit.then((exit) => {
-        if (exit.kind !== 'exited' || exit.code !== 0) {
+        if (failed(exit)) {
           logger.warn(
             `notify-send failed on the no-tab hint: ${describeExit(exit)}`,
           );
@@ -112,6 +118,13 @@ export function createNotifier({
       });
     },
   };
+}
+
+// SIGINT comes only from close() or the daemon's stop (SPEC §5), so a
+// notify-send it ended did not fail.
+function failed(exit: ProgramExit): boolean {
+  if (exit.kind === 'signalled') return exit.signal !== 'SIGINT';
+  return exit.kind === 'failed' || exit.code !== 0;
 }
 
 // The order of the options is the order of the buttons (UI draft §4).

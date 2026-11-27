@@ -71,8 +71,10 @@ export function createSoundPlayer({
       const args = [volumeOption(player, volume), await fileToPlay(file)];
       const { exit } = run(player.path, args, { timeoutMs: CHILD_TIMEOUT_MS });
       const ended = await exit;
-      // Q5: logged only; no retry with the bundled sound.
-      if (ended.kind !== 'exited' || ended.code !== 0) {
+      // Q5: logged only; no retry with the bundled sound. SIGINT comes only
+      // from the daemon's stop, which is no failure.
+      const stopped = ended.kind === 'signalled' && ended.signal === 'SIGINT';
+      if (!stopped && (ended.kind !== 'exited' || ended.code !== 0)) {
         logger.warn(`${player.name} failed: ${describeExit(ended)}`);
       }
     },

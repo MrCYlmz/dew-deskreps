@@ -123,6 +123,10 @@ export interface ReminderService {
   onResumed(listener: () => void): void;
   // FR-27: every open reminder becomes missed at `at`, in one write.
   markOpenRemindersMissed(at: Date): Promise<void>;
+  // The daemon's stop has begun: no notification is shown and no
+  // notification action is taken from now on (AC 16). The stop itself ends
+  // the open notification's process.
+  beginStop(): void;
 }
 
 export interface ReminderServiceOptions {
@@ -171,6 +175,7 @@ export function createReminderService({
   let shown: { reminderId: string; notification: OpenNotification } | undefined;
   // A reminder this step made pending, to notify once the step ends.
   let fired: Reminder | undefined;
+  let stopping = false;
 
   function current(): DataFile {
     return unwritten ?? repository.data();
@@ -303,7 +308,7 @@ export function createReminderService({
     }
     const firing = fired;
     fired = undefined;
-    if (firing === undefined || pausedUntil !== undefined) return;
+    if (firing === undefined || pausedUntil !== undefined || stopping) return;
     sound.playReminder().catch((error: unknown) => {
       logger.warn(`the reminder sound failed: ${messageOf(error)}`);
     });
@@ -347,8 +352,10 @@ export function createReminderService({
     reminderId: string,
     action: NotificationAction | undefined,
   ): Promise<void> {
-    if (shown?.notification !== notification) return;
+    if (stopping || shown?.notification !== notification) return;
     if (action === undefined) {
+      // notify-send missing or failing is logged where it happens (AC 9).
+      if (!notification.shown) return;
       // Q5: the reminder stays pending until a nag or a re-fire.
       logger.info(
         `the notification of reminder ${reminderId} ended without an action`,
@@ -787,6 +794,10 @@ export function createReminderService({
 
     onResumed(listener) {
       resumedListeners.push(listener);
+    },
+
+    beginStop() {
+      stopping = true;
     },
 
     markOpenRemindersMissed: (at) =>

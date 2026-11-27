@@ -35,6 +35,10 @@ export const SET_ASIDE_INVALID_FILES = 5;
 // SPEC §5 degraded operation (A18): short-lived external programs are killed
 // after this.
 export const CHILD_TIMEOUT_MS = 5_000;
+// AC 16: how long the stop waits for children after SIGINT before SIGKILL.
+export const CHILD_STOP_WAIT_MS = 5_000;
+// SR-8: the most output kept from a child; the tools print a few lines.
+export const MAX_CHILD_OUTPUT_BYTES = 64 * 1024;
 // SPEC §5: notify-send needs libnotify 0.8 or later for --print-id.
 export const MIN_NOTIFY_SEND_VERSION = { major: 0, minor: 8 } as const;
 
