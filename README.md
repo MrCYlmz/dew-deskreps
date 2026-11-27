@@ -47,6 +47,15 @@ systemctl --user enable --now deskreps
 
 Stop a daemon you started with `npm start` first: only one runs at a time. After pulling a new version, run `npm run build` and `systemctl --user restart deskreps`.
 
+On Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1` (the default), systemd cannot set up the file system sandbox of a user unit, so `ProtectSystem`, `ProtectHome` and `ReadWritePaths` have no effect; `UMask` and `NoNewPrivileges` still apply. To check your machine, compare the mount namespace of a sandboxed process with your shell's:
+
+```sh
+systemd-run --user --wait --pipe --quiet -p ProtectHome=read-only readlink /proc/self/ns/mnt
+readlink /proc/self/ns/mnt
+```
+
+The same `mnt:[…]` number twice means the sandbox is not applied; different numbers mean it is.
+
 ### Status and logs
 
 ```sh
