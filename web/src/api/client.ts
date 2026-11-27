@@ -1,19 +1,187 @@
-import type { StateResponse } from '../../../src/api/contract';
+import type { z } from 'zod';
+import {
+  ChangedEventSchema,
+  ConfigResponseSchema,
+  DoneResponseSchema,
+  ErrorBodySchema,
+  ExercisesResponseSchema,
+  PauseResponseSchema,
+  RemindersResponseSchema,
+  SkipResponseSchema,
+  SnoozeResponseSchema,
+  StateEventSchema,
+  StateResponseSchema,
+  type ChangedEvent,
+  type ConfigResponse,
+  type DoneResponse,
+  type ErrorCode,
+  type ExercisesResponse,
+  type PauseRequest,
+  type PauseResponse,
+  type RemindersResponse,
+  type SkipRequest,
+  type SkipResponse,
+  type SnoozeResponse,
+  type StateResponse,
+} from '../../../src/api/contract';
+
+export type ApiFailure =
+  | { kind: 'daemon'; code: ErrorCode; message: string }
+  | { kind: 'unreachable' }
+  | { kind: 'unreadable' };
+
+export class ApiError extends Error {
+  readonly failure: ApiFailure;
+
+  constructor(failure: ApiFailure) {
+    super(
+      failure.kind === 'daemon'
+        ? `The daemon answered ${failure.code}: ${failure.message}`
+        : `The daemon is ${failure.kind}`,
+    );
+    this.name = 'ApiError';
+    this.failure = failure;
+  }
+}
+
+export interface EventHandlers {
+  onState(state: StateResponse): void;
+  onChanged(kind: ChangedEvent['kind']): void;
+  onClosed(): void;
+}
 
 export interface ApiClient {
   getState(): Promise<StateResponse>;
+  getExercises(): Promise<ExercisesResponse>;
+  getConfig(): Promise<ConfigResponse>;
+  // `date` is the browser's local date, YYYY-MM-DD.
+  getMissedReminders(date: string): Promise<RemindersResponse>;
+  done(reminderId: string): Promise<DoneResponse>;
+  snooze(reminderId: string): Promise<SnoozeResponse>;
+  skip(reminderId: string, request: SkipRequest): Promise<SkipResponse>;
+  pause(request: PauseRequest): Promise<PauseResponse>;
+  resume(): Promise<void>;
+  // Opens the one EventSource; the returned function closes it.
+  subscribe(handlers: EventHandlers): () => void;
+}
+
+async function send(path: string, body?: object): Promise<Response> {
+  try {
+    return await fetch(
+      path,
+      body === undefined
+        ? undefined
+        : {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          },
+    );
+  } catch {
+    throw new ApiError({ kind: 'unreachable' });
+  }
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    throw new ApiError({ kind: 'unreadable' });
+  }
+}
+
+async function failureOf(response: Response): Promise<ApiError> {
+  const body = ErrorBodySchema.safeParse(await readJson(response));
+  return new ApiError(
+    body.success
+      ? { kind: 'daemon', ...body.data.error }
+      : { kind: 'unreadable' },
+  );
+}
+
+async function request<Schema extends z.ZodType>(
+  schema: Schema,
+  path: string,
+  body?: object,
+): Promise<z.infer<Schema>> {
+  const response = await send(path, body);
+  if (!response.ok) throw await failureOf(response);
+  const parsed = schema.safeParse(await readJson(response));
+  if (!parsed.success) throw new ApiError({ kind: 'unreadable' });
+  return parsed.data;
+}
+
+function reminderPath(reminderId: string, action: string): string {
+  return `/api/reminders/${encodeURIComponent(reminderId)}/${action}`;
+}
+
+// An event whose data is not JSON or fails its schema is dropped; the next
+// valid state replaces whatever it would have said (build Q1).
+function parseEvent<Schema extends z.ZodType>(
+  schema: Schema,
+  event: MessageEvent<string>,
+): z.infer<Schema> | undefined {
+  let data: unknown;
+  try {
+    data = JSON.parse(event.data);
+  } catch {
+    return undefined;
+  }
+  const parsed = schema.safeParse(data);
+  return parsed.success ? parsed.data : undefined;
 }
 
 export function createApiClient(): ApiClient {
   return {
-    async getState() {
-      const response = await fetch('/api/state');
-      if (!response.ok) {
-        throw new Error(
-          `GET /api/state failed with status ${String(response.status)}`,
-        );
-      }
-      return (await response.json()) as StateResponse;
+    getState: () => request(StateResponseSchema, '/api/state'),
+    getExercises: () => request(ExercisesResponseSchema, '/api/exercises'),
+    getConfig: () => request(ConfigResponseSchema, '/api/config'),
+    getMissedReminders: (date) => {
+      const query = new URLSearchParams({
+        status: 'missed',
+        from: date,
+        to: date,
+      });
+      return request(
+        RemindersResponseSchema,
+        `/api/reminders?${query.toString()}`,
+      );
+    },
+    done: (reminderId) =>
+      request(DoneResponseSchema, reminderPath(reminderId, 'done'), {}),
+    snooze: (reminderId) =>
+      request(SnoozeResponseSchema, reminderPath(reminderId, 'snooze'), {}),
+    skip: (reminderId, skipRequest) =>
+      request(
+        SkipResponseSchema,
+        reminderPath(reminderId, 'skip'),
+        skipRequest,
+      ),
+    pause: (pauseRequest) =>
+      request(PauseResponseSchema, '/api/pause', pauseRequest),
+    async resume() {
+      // 204 with no body.
+      const response = await send('/api/resume', {});
+      if (!response.ok) throw await failureOf(response);
+    },
+    subscribe(handlers) {
+      const source = new EventSource('/api/events');
+      source.addEventListener('state', (event: MessageEvent<string>) => {
+        const state = parseEvent(StateEventSchema, event);
+        if (state) handlers.onState(state);
+      });
+      source.addEventListener('changed', (event: MessageEvent<string>) => {
+        const changed = parseEvent(ChangedEventSchema, event);
+        if (changed) handlers.onChanged(changed.kind);
+      });
+      // EventSource fires `error` both while it retries on its own and when
+      // it gives up; only a stream closed for good is reported (A39).
+      source.addEventListener('error', () => {
+        if (source.readyState === EventSource.CLOSED) handlers.onClosed();
+      });
+      return () => {
+        source.close();
+      };
     },
   };
 }
