@@ -2,6 +2,7 @@ import js from '@eslint/js';
 import prettier from 'eslint-config-prettier';
 import { defineConfig } from 'eslint/config';
 import tseslint from 'typescript-eslint';
+import dataAsText from './eslint-rules/data-as-text.js';
 
 export default defineConfig(
   { ignores: ['dist/', 'web/dist/', 'coverage/'] },
@@ -15,6 +16,11 @@ export default defineConfig(
         tsconfigRootDir: import.meta.dirname,
       },
     },
+  },
+  {
+    files: ['web/**/*.{ts,tsx}'],
+    plugins: { sr23: dataAsText },
+    rules: { 'sr23/data-as-text': 'error' },
   },
   {
     files: ['**/*.js'],
