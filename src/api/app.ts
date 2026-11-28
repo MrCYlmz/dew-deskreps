@@ -4,6 +4,7 @@ import { HTTPException } from 'hono/http-exception';
 import { routePath } from 'hono/route';
 
 import type { Config } from '../config.js';
+import { createExerciseService } from '../daemon/exercise-service.js';
 import {
   RequestRefused,
   type ReminderService,
@@ -45,7 +46,11 @@ export function createApp(deps: AppDeps): Hono {
       ...events.warnings(),
     ]);
   events.readStateFrom(state);
-  registerRoutes(app, { ...deps, state });
+  registerRoutes(app, {
+    ...deps,
+    exercises: createExerciseService(reminders),
+    state,
+  });
 
   app.all('/api/*', (c) =>
     errorResponse(
