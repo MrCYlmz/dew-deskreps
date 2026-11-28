@@ -74,4 +74,6 @@ export interface Notifier {
 export interface SoundPlayer {
   // Resolves once the sound has played or failed; never rejects.
   playReminder(): Promise<void>;
+  // The nag sound (FR-12, SPEC §5); resolves and never rejects the same way.
+  playNag(): Promise<void>;
 }
