@@ -3,6 +3,8 @@ import { resolve } from 'node:path';
 
 import { expect, test } from 'vitest';
 
+import { CHILD_STOP_WAIT_MS, STOP_WRITE_WAIT_MS } from '../../src/config.js';
+
 // GH-17 AC 8: the user unit carries the hardening of AC 2 (SR-28), the clean
 // stop of AC 5 and the restart policy of AC 6, and nothing SR-28 forbids.
 
@@ -10,9 +12,13 @@ const UNIT_FILE = resolve(
   import.meta.dirname,
   '../../assets/systemd/deskreps.service',
 );
-// SPEC §5 and A18: the daemon's child process timeout, the longest it waits
-// for a child on stop (AC 5).
-const DAEMON_CHILD_WAIT_SECONDS = 5;
+// AC 5: the daemon's whole bounded stop, the pending-write wait plus the
+// child wait.
+const DAEMON_STOP_SECONDS = (STOP_WRITE_WAIT_MS + CHILD_STOP_WAIT_MS) / 1000;
+// systemd's default start limit (systemd-system.conf(5), AC 6): a unit started
+// more than this many times within this interval is not started again.
+const DEFAULT_START_LIMIT_BURST = 5;
+const DEFAULT_START_LIMIT_INTERVAL_SECONDS = 10;
 
 interface Assignment {
   section: string;
@@ -151,9 +157,9 @@ test('stop sends SIGTERM to the daemon only, not to its children: KillMode=mixed
   expect(keysAnywhere(unit, 'KillSignal')).toEqual([]);
 });
 
-test('the stop timeout outlasts the daemon’s bounded child wait (AC 5)', async () => {
+test('the stop timeout outlasts the daemon’s whole bounded stop, pending writes and children (AC 5)', async () => {
   const timeout = serviceValue(await readUnit(), 'TimeoutStopSec');
-  expect(timeSpanSeconds(timeout)).toBeGreaterThan(DAEMON_CHILD_WAIT_SECONDS);
+  expect(timeSpanSeconds(timeout)).toBeGreaterThan(DAEMON_STOP_SECONDS);
 });
 
 test('a failed daemon is restarted: Restart=on-failure (AC 6)', async () => {
@@ -163,6 +169,16 @@ test('a failed daemon is restarted: Restart=on-failure (AC 6)', async () => {
 test('a restart waits a delay first: RestartSec is set and above zero (AC 6)', async () => {
   const delay = serviceValue(await readUnit(), 'RestartSec');
   expect(timeSpanSeconds(delay)).toBeGreaterThan(0);
+});
+
+test('a daemon that keeps refusing to start reaches the default start limit: the restart delay is short enough (AC 6)', async () => {
+  const delay = serviceValue(await readUnit(), 'RestartSec');
+  // The start after the burst is refused only while it falls inside the
+  // interval; it comes a burst of delays after the first start, at the
+  // earliest.
+  expect(timeSpanSeconds(delay) * DEFAULT_START_LIMIT_BURST).toBeLessThan(
+    DEFAULT_START_LIMIT_INTERVAL_SECONDS,
+  );
 });
 
 test('systemd’s default start limit stops a daemon that keeps failing: no start limit is overridden (AC 6)', async () => {
