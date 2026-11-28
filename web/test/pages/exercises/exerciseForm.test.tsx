@@ -1065,6 +1065,54 @@ describe('Form in flight (AC 10)', () => {
     expect(screen.getAllByRole('form')).toEqual([addForm()]);
   });
 
+  // decisions.md, review round 2: Remove opens a panel too.
+  it('makes the other rows’ Remove busy while an edit is saved, so no question opens and the save still lands', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ exercises: [pushUps, squats] });
+    const save = deferred<Exercise>();
+    daemon.api.updateExercise.mockReturnValue(save.promise);
+    await renderExercises(daemon);
+
+    const fields = await openEdit(user, 'Push-ups');
+    await user.clear(fields.defaultTarget());
+    await user.type(fields.defaultTarget(), '20');
+    await user.click(submitButton(editForm('Push-ups'), 'Save'));
+
+    expect(button('Remove, Squats')).toHaveAttribute('aria-disabled', 'true');
+    await user.click(button('Remove, Squats'));
+    expect(screen.queryByRole('group')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('form')).toEqual([editForm('Push-ups')]);
+
+    save.resolve(exerciseWith({ defaultTarget: 20 }));
+    await waitFor(() => {
+      expect(announcedText()).toBe('Saved Push-ups.');
+    });
+  });
+
+  it('makes every row’s Remove busy while an add is saved, so no question opens and the add still lands', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ exercises: [pushUps, squats] });
+    const save = deferred<Exercise>();
+    daemon.api.addExercise.mockReturnValue(save.promise);
+    await renderExercises(daemon);
+
+    await fillAdd(user, { name: 'Lunges', defaultTarget: '10' });
+    await user.click(submitButton(addForm(), 'Add exercise'));
+
+    expect(button('Remove, Push-ups')).toHaveAttribute('aria-disabled', 'true');
+    expect(button('Remove, Squats')).toHaveAttribute('aria-disabled', 'true');
+    await user.click(button('Remove, Squats'));
+    expect(screen.queryByRole('group')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('form')).toEqual([addForm()]);
+
+    save.resolve(
+      exerciseWith({ id: NEW_EXERCISE_ID, name: 'Lunges', defaultTarget: 10 }),
+    );
+    await waitFor(() => {
+      expect(announcedText()).toBe('Added Lunges.');
+    });
+  });
+
   it('ignores another submit, Cancel and Escape while the save is in flight', async () => {
     const user = userEvent.setup();
     const daemon = fakeDaemon({ exercises: [pushUps] });
