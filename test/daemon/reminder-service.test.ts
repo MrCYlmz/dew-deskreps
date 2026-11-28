@@ -8,7 +8,7 @@ import {
   type ReminderService,
 } from '../../src/daemon/reminder-service.js';
 import { startScheduler } from '../../src/daemon/scheduler.js';
-import type { Repository } from '../../src/domain/ports.js';
+import type { MeetingCheck, Repository } from '../../src/domain/ports.js';
 import {
   DataFileSchema,
   MAX_REMINDERS,
@@ -3149,5 +3149,881 @@ describe('log lines of nags and missed (GH-8 AC 10, SR-19)', () => {
       expect(message).not.toContain('Push-ups');
       expect(message).not.toContain('starting amount');
     }
+  });
+});
+
+// GH-12 ACs 5–11 (SPEC §6, MR-1, MR-2, MR-6, MR-7, FR-4, FR-27, FR-28): the
+// meeting state and the deferral. The mic source's checks reach the service
+// through meetingCheck, at the fake clock's time; ticks are driven by hand.
+
+const busyMic: MeetingCheck = { busy: true, reason: 'chrome' };
+const freeMic: MeetingCheck = { busy: false };
+
+// SPEC §3.2 defaults, set here so a changed default cannot move them.
+const meetingConfig = {
+  ...testConfig,
+  nagRepeatMinutes: 5,
+  maxNags: 3,
+  meetings: {
+    ...testConfig.meetings,
+    resumeDelayMinutes: 2,
+    mic: { ...testConfig.meetings.mic, releaseMinutes: 2 },
+  },
+};
+
+function withMeetingTimes(
+  releaseMinutes: number,
+  resumeDelayMinutes: number,
+): typeof meetingConfig {
+  return {
+    ...meetingConfig,
+    meetings: {
+      ...meetingConfig.meetings,
+      resumeDelayMinutes,
+      mic: { ...meetingConfig.meetings.mic, releaseMinutes },
+    },
+  };
+}
+
+// Minutes after the first reminder's due time.
+function at(minutes: number): Date {
+  return minutesAfter(firstDue, minutes);
+}
+
+const notInMeeting = { inMeeting: false, since: null, source: null };
+
+async function meetingApp(options: TestAppOptions = {}): Promise<TestApp> {
+  return open({ config: meetingConfig, ...options });
+}
+
+async function checkAt(
+  app: TestApp,
+  time: Date,
+  check: MeetingCheck,
+): Promise<void> {
+  app.clock.set(time);
+  await app.reminders.meetingCheck(check);
+  await settle();
+}
+
+async function meetingOf(app: TestApp) {
+  return (await app.state()).meeting;
+}
+
+async function expectInMeetingSince(app: TestApp, since: Date): Promise<void> {
+  const meeting = await meetingOf(app);
+  expect(meeting.inMeeting).toBe(true);
+  expect(instant(meeting.since ?? undefined)).toBe(since.getTime());
+  expect(meeting.source).toBe('mic');
+}
+
+// A reminder fired at firstDue, then deferred by a meeting starting at +1.
+async function deferredByMeeting(app: TestApp): Promise<Reminder> {
+  const fired = await fireFirst(app);
+  await checkAt(app, at(1), busyMic);
+  return fired;
+}
+
+function infoLinesFrom(app: TestApp, from: number): string[] {
+  return app.logger.lines
+    .slice(from)
+    .filter(({ level }) => level === 'info')
+    .map(({ message }) => message);
+}
+
+describe('the meeting state (GH-12 AC 5, MR-2, SPEC §6)', () => {
+  test('without a busy check the daemon is not in a meeting', async () => {
+    const app = await meetingApp();
+
+    expect(await meetingOf(app)).toEqual(notInMeeting);
+  });
+
+  test('a free check starts no meeting', async () => {
+    const app = await meetingApp();
+
+    await checkAt(app, at(-30), freeMic);
+
+    expect(await meetingOf(app)).toEqual(notInMeeting);
+  });
+
+  test('the first busy check starts a meeting, since that check, source mic', async () => {
+    const app = await meetingApp();
+
+    await checkAt(app, at(-30), busyMic);
+
+    await expectInMeetingSince(app, at(-30));
+  });
+
+  test('later busy checks keep since at the first busy check', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-30), busyMic);
+
+    await checkAt(app, at(-29.5), busyMic);
+    await checkAt(app, at(-29), busyMic);
+
+    await expectInMeetingSince(app, at(-30));
+  });
+
+  test('the meeting goes on through the release time, since unchanged', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-30), busyMic);
+    await checkAt(app, at(-20), freeMic);
+
+    await tickAt(app, minutesAfter(at(-20), 2 - 0.25));
+
+    await expectInMeetingSince(app, at(-30));
+  });
+
+  test('the meeting ends once the mic has been free for releaseMinutes', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-30), busyMic);
+    await checkAt(app, at(-20), freeMic);
+    await checkAt(app, at(-19.5), freeMic);
+
+    await tickAt(app, at(-18));
+
+    expect(await meetingOf(app)).toEqual(notInMeeting);
+  });
+
+  test('a busy check during the release time keeps the meeting; the release counts from the next free check', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-30), busyMic);
+    await checkAt(app, at(-20), freeMic);
+    await checkAt(app, at(-19), busyMic);
+    await checkAt(app, at(-18.5), freeMic);
+
+    await tickAt(app, at(-18));
+    await expectInMeetingSince(app, at(-30));
+    await tickAt(app, minutesAfter(at(-18.5), 2 - 0.25));
+    await expectInMeetingSince(app, at(-30));
+    await tickAt(app, minutesAfter(at(-18.5), 2));
+
+    expect(await meetingOf(app)).toEqual(notInMeeting);
+  });
+
+  test('with releaseMinutes 0 the first free check ends the meeting', async () => {
+    const app = await meetingApp({ config: withMeetingTimes(0, 2) });
+    await checkAt(app, at(-30), busyMic);
+
+    await checkAt(app, at(-20), freeMic);
+
+    expect(await meetingOf(app)).toEqual(notInMeeting);
+  });
+
+  test('a meeting after one that ended has its own since', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-40), busyMic);
+    await checkAt(app, at(-35), freeMic);
+    await tickAt(app, at(-33));
+
+    await checkAt(app, at(-30), busyMic);
+
+    await expectInMeetingSince(app, at(-30));
+  });
+
+  test('the meeting state does not change the next due time', async () => {
+    const app = await meetingApp();
+
+    await checkAt(app, at(-30), busyMic);
+
+    expect(await nextDue(app)).toBe(firstDue.getTime());
+  });
+});
+
+describe('a reminder that comes due during a meeting (GH-12 AC 6, MR-1)', () => {
+  test('is created deferred because of the meeting, with fireTime its scheduledFor and no firedAt', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-5), busyMic);
+
+    await tickAt(app, at(0.25));
+    await settle();
+
+    const [created] = (await app.stored()).reminders;
+    expect(created?.status).toBe('deferred');
+    expect(created?.deferredBecause).toBe('meeting');
+    expect(instant(created?.scheduledFor)).toBe(firstDue.getTime());
+    expect(instant(created?.fireTime)).toBe(firstDue.getTime());
+    expect(created?.firedAt).toBeUndefined();
+    expect(created?.nagCount).toBe(0);
+  });
+
+  test('shows no notification and plays no sound', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-5), busyMic);
+
+    await tickAt(app, firstDue);
+    await settle();
+
+    expect(app.notifier.shown).toEqual([]);
+    expect(app.sound.plays).toBe(0);
+    expect(app.sound.nagPlays).toBe(0);
+  });
+
+  test('carries its suggestion (A24)', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-5), busyMic);
+
+    await tickAt(app, firstDue);
+
+    const [created] = (await app.stored()).reminders;
+    expect(created?.suggestion?.exerciseId).toBe(pushUps.id);
+  });
+
+  test('is the open reminder in the state', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-5), busyMic);
+
+    await tickAt(app, firstDue);
+
+    const state = await app.state();
+    expect(state.openReminder?.status).toBe('deferred');
+    expect(state.nextDueAt).toBeNull();
+  });
+
+  test('due during the release time is deferred too', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-5), busyMic);
+    await checkAt(app, at(-1), freeMic);
+
+    await tickAt(app, firstDue);
+    await settle();
+
+    expect((await openReminder(app)).status).toBe('deferred');
+    expect(app.notifier.shown).toEqual([]);
+  });
+
+  test('due after the meeting ended fires as usual', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-10), busyMic);
+    await checkAt(app, at(-5), freeMic);
+    await tickAt(app, at(-3));
+
+    await tickAt(app, firstDue);
+    await settle();
+
+    expect((await openReminder(app)).status).toBe('pending');
+    expect(app.notifier.shown).toHaveLength(1);
+  });
+
+  test('neither nags nor becomes missed while the meeting lasts', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-5), busyMic);
+    await tickAt(app, firstDue);
+
+    for (let minute = 0.5; minute <= 180; minute += 0.5) {
+      await checkAt(app, at(minute), busyMic);
+      await tickAt(app, at(minute));
+    }
+    await settle();
+
+    const stored = await openReminder(app);
+    expect(stored.status).toBe('deferred');
+    expect(stored.nagCount).toBe(0);
+    expect(app.notifier.shown).toEqual([]);
+    expect(app.sound.plays + app.sound.nagPlays).toBe(0);
+  });
+
+  test('is logged at info with its id', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-5), busyMic);
+    const from = app.logger.lines.length;
+
+    await tickAt(app, firstDue);
+
+    const created = await openReminder(app);
+    expect(
+      infoLinesFrom(app, from).filter((line) => line.includes(created.id)),
+    ).toHaveLength(1);
+  });
+});
+
+describe('a meeting starts while a reminder is pending (GH-12 AC 7, MR-6)', () => {
+  test('the reminder becomes deferred because of the meeting; firedAt, fireTime and nagCount stay', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    await tickAt(app, at(5));
+    const nagged = await storedOpen(app, fired.id);
+    expect(nagged.nagCount).toBe(1);
+
+    await checkAt(app, at(7), busyMic);
+
+    expect(await storedOpen(app, fired.id)).toEqual({
+      ...nagged,
+      status: 'deferred',
+      deferredBecause: 'meeting',
+    });
+  });
+
+  test('its notification is closed', async () => {
+    const app = await meetingApp();
+    await fireFirst(app);
+    const notification = app.notifier.last();
+
+    await checkAt(app, at(1), busyMic);
+
+    expect(notification.closed).toBe(true);
+    expect(app.notifier.open()).toEqual([]);
+  });
+
+  test('nagging stops: no nag and no missed marking while deferred', async () => {
+    const app = await meetingApp();
+    const fired = await deferredByMeeting(app);
+
+    for (let minute = 1.25; minute <= 60; minute += 0.25) {
+      await tickAt(app, at(minute));
+    }
+    await settle();
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('deferred');
+    expect(stored.nagCount).toBe(0);
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.nagPlays).toBe(0);
+  });
+
+  test('a snoozed reminder stays snoozed when a meeting starts', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await app.reminders.snooze(fired.id);
+
+    await checkAt(app, at(2), busyMic);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('snoozed');
+    expect(stored.deferredBecause).toBeUndefined();
+  });
+
+  test('the deferral is logged at info with the reminder id', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    const from = app.logger.lines.length;
+
+    await checkAt(app, at(1), busyMic);
+
+    expect(
+      infoLinesFrom(app, from).filter((line) => line.includes(fired.id)),
+    ).toHaveLength(1);
+  });
+
+  test('a deferred reminder can still be skipped', async () => {
+    const app = await meetingApp();
+    const fired = await deferredByMeeting(app);
+    app.clock.set(at(2));
+
+    const response = await app.send(`/api/reminders/${fired.id}/skip`, {
+      method: 'POST',
+      body: {},
+    });
+
+    expect(response.status).toBe(200);
+    expect((await storedOpen(app, fired.id)).status).toBe('skipped');
+  });
+});
+
+describe('a deferred reminder re-fires after the meeting (GH-12 AC 8, MR-2, MR-7, FR-28)', () => {
+  // Busy at +1, free from +10: the meeting ends at +12, the re-fire is due
+  // at +14.
+  async function meetingEndedAt12(app: TestApp): Promise<Reminder> {
+    const fired = await deferredByMeeting(app);
+    await checkAt(app, at(10), freeMic);
+    await tickAt(app, at(12));
+    return fired;
+  }
+
+  test('not before resumeDelayMinutes after the meeting ended', async () => {
+    const app = await meetingApp();
+    const fired = await meetingEndedAt12(app);
+
+    await tickAt(app, at(14 - 0.25));
+    await settle();
+
+    expect((await storedOpen(app, fired.id)).status).toBe('deferred');
+    expect(app.notifier.shown).toHaveLength(1);
+  });
+
+  test('resumeDelayMinutes after the meeting ended it is pending again: firedAt now, nagCount 0, deferredBecause cleared, fireTime and scheduledFor kept', async () => {
+    const app = await meetingApp();
+    const fired = await meetingEndedAt12(app);
+    await tickAt(app, at(5));
+
+    await tickAt(app, at(14));
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(instant(stored.firedAt)).toBe(at(14).getTime());
+    expect(stored.nagCount).toBe(0);
+    expect(stored.deferredBecause).toBeUndefined();
+    expect(stored.fireTime).toBe(fired.fireTime);
+    expect(stored.scheduledFor).toBe(fired.scheduledFor);
+    expect(stored.suggestion).toEqual(fired.suggestion);
+  });
+
+  test('the re-fire shows a new notification and plays the reminder sound', async () => {
+    const app = await meetingApp();
+    await meetingEndedAt12(app);
+
+    await tickAt(app, at(14));
+    await settle();
+
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.notifier.open()).toEqual([app.notifier.last()]);
+    expect(app.sound.plays).toBe(2);
+  });
+
+  test('a reminder created deferred fires for the first time at the re-fire', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-5), busyMic);
+    await tickAt(app, firstDue);
+    await checkAt(app, at(10), freeMic);
+    await tickAt(app, at(12));
+
+    await tickAt(app, at(14));
+    await settle();
+
+    const stored = await openReminder(app);
+    expect(stored.status).toBe('pending');
+    expect(instant(stored.firedAt)).toBe(at(14).getTime());
+    expect(instant(stored.fireTime)).toBe(firstDue.getTime());
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('by default it fires 4 minutes after the mic was released, also without a tick at the meeting end', async () => {
+    const app = await meetingApp();
+    const fired = await deferredByMeeting(app);
+    await checkAt(app, at(10), freeMic);
+
+    await tickAt(app, at(14));
+
+    expect((await storedOpen(app, fired.id)).status).toBe('pending');
+  });
+
+  test('with releaseMinutes and resumeDelayMinutes 0 it fires at the first tick after the free check', async () => {
+    const app = await meetingApp({ config: withMeetingTimes(0, 0) });
+    const fired = await deferredByMeeting(app);
+    await checkAt(app, at(10), freeMic);
+
+    await tickAt(app, at(10.25));
+
+    expect((await storedOpen(app, fired.id)).status).toBe('pending');
+  });
+
+  test('nags count from the re-fire, not from the first fire (FR-28)', async () => {
+    const app = await meetingApp();
+    const fired = await meetingEndedAt12(app);
+    await tickAt(app, at(14));
+
+    await tickAt(app, at(19 - 0.25));
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(0);
+    await tickAt(app, at(19));
+    await settle();
+
+    expect((await storedOpen(app, fired.id)).nagCount).toBe(1);
+    expect(app.sound.nagPlays).toBe(1);
+  });
+
+  test('a meeting that starts again before the re-fire keeps it deferred, until resumeDelayMinutes after that meeting', async () => {
+    const app = await meetingApp();
+    const fired = await meetingEndedAt12(app);
+    await checkAt(app, at(13), busyMic);
+
+    await tickAt(app, at(14));
+    expect((await storedOpen(app, fired.id)).status).toBe('deferred');
+    await checkAt(app, at(20), freeMic);
+    await tickAt(app, at(22));
+    await tickAt(app, at(24 - 0.25));
+    expect((await storedOpen(app, fired.id)).status).toBe('deferred');
+    await tickAt(app, at(24));
+    await settle();
+
+    expect((await storedOpen(app, fired.id)).status).toBe('pending');
+    expect(app.notifier.shown).toHaveLength(2);
+  });
+
+  test('a snooze that ends during a meeting defers the reminder instead of firing (MR-7)', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await app.reminders.snooze(fired.id);
+    await checkAt(app, at(5), busyMic);
+
+    await tickAt(app, at(11));
+    await settle();
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('deferred');
+    expect(stored.deferredBecause).toBe('meeting');
+    expect(stored.snoozedUntil).toBeUndefined();
+    expect(stored.snoozeCount).toBe(1);
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('a snooze that ends during the release time defers the reminder too', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await app.reminders.snooze(fired.id);
+    await checkAt(app, at(5), busyMic);
+    await checkAt(app, at(10), freeMic);
+
+    await tickAt(app, at(11));
+
+    expect((await storedOpen(app, fired.id)).status).toBe('deferred');
+  });
+
+  test('a reminder a snooze deferred re-fires after the meeting', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await app.reminders.snooze(fired.id);
+    await checkAt(app, at(5), busyMic);
+    await tickAt(app, at(11));
+    await checkAt(app, at(20), freeMic);
+
+    await tickAt(app, at(24));
+    await settle();
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(instant(stored.firedAt)).toBe(at(24).getTime());
+    expect(app.notifier.shown).toHaveLength(2);
+  });
+});
+
+describe('pause and meetings (GH-12 AC 9, FR-4, MR-7)', () => {
+  test('meeting tracking goes on while paused', async () => {
+    const app = await meetingApp();
+    app.clock.set(at(-30));
+    await pauseFor(app, 60);
+
+    await checkAt(app, at(-20), busyMic);
+
+    await expectInMeetingSince(app, at(-20));
+    expect((await app.state()).pause).not.toBeNull();
+  });
+
+  test('a meeting ends while paused', async () => {
+    const app = await meetingApp();
+    app.clock.set(at(-30));
+    await pauseFor(app, 60);
+    await checkAt(app, at(-20), busyMic);
+    await checkAt(app, at(-10), freeMic);
+
+    await tickAt(app, at(-8));
+
+    expect(await meetingOf(app)).toEqual(notInMeeting);
+  });
+
+  test('a meeting that starts while paused does not defer the pending reminder', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await pauseFor(app, 30);
+    const from = app.logger.lines.length;
+
+    await checkAt(app, at(2), busyMic);
+    await tickAt(app, at(3));
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(stored.deferredBecause).toBeUndefined();
+    expect(
+      infoLinesFrom(app, from).filter((line) => line.includes(fired.id)),
+    ).toEqual([]);
+  });
+
+  test('at a manual resume during a meeting, the pending reminder is deferred instead of re-firing', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await pauseFor(app, 30);
+    await checkAt(app, at(2), busyMic);
+    app.clock.set(at(10));
+
+    await resume(app);
+    await settle();
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('deferred');
+    expect(stored.deferredBecause).toBe('meeting');
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('at the resume at until during a meeting, the pending reminder is deferred', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await pauseFor(app, 30);
+    await checkAt(app, at(2), busyMic);
+
+    await tickAt(app, at(31));
+    await settle();
+
+    expect((await app.state()).pause).toBeNull();
+    expect((await storedOpen(app, fired.id)).status).toBe('deferred');
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('at resume during a meeting, a snoozed reminder whose snooze ran out during the pause is deferred', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await app.reminders.snooze(fired.id);
+    app.clock.set(at(2));
+    await pauseFor(app, 30);
+    await checkAt(app, at(3), busyMic);
+    app.clock.set(at(20));
+
+    await resume(app);
+    await settle();
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('deferred');
+    expect(stored.snoozedUntil).toBeUndefined();
+    expect(app.sound.plays).toBe(1);
+  });
+
+  test('a deferred reminder whose re-fire time passes during the pause does not fire while paused', async () => {
+    const app = await meetingApp();
+    const fired = await deferredByMeeting(app);
+    app.clock.set(at(2));
+    await pauseFor(app, 30);
+    await checkAt(app, at(10), freeMic);
+
+    await tickAt(app, at(12));
+    await tickAt(app, at(14));
+    await tickAt(app, at(20));
+    await settle();
+
+    expect((await storedOpen(app, fired.id)).status).toBe('deferred');
+    expect(app.notifier.shown).toHaveLength(1);
+  });
+
+  test('a deferred reminder whose re-fire time passed during the pause fires at resume', async () => {
+    const app = await meetingApp();
+    const fired = await deferredByMeeting(app);
+    app.clock.set(at(2));
+    await pauseFor(app, 30);
+    await checkAt(app, at(10), freeMic);
+    await tickAt(app, at(14));
+    app.clock.set(at(20));
+
+    await resume(app);
+    await settle();
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(instant(stored.firedAt)).toBe(at(20).getTime());
+    expect(stored.deferredBecause).toBeUndefined();
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.sound.plays).toBe(2);
+  });
+
+  test('a deferred reminder still in a meeting at resume stays deferred', async () => {
+    const app = await meetingApp();
+    const fired = await deferredByMeeting(app);
+    app.clock.set(at(2));
+    await pauseFor(app, 30);
+    app.clock.set(at(20));
+
+    await resume(app);
+    await settle();
+
+    expect((await storedOpen(app, fired.id)).status).toBe('deferred');
+    expect(app.notifier.shown).toHaveLength(1);
+  });
+
+  test('a deferred reminder whose re-fire time is still ahead at resume fires then', async () => {
+    const app = await meetingApp();
+    const fired = await deferredByMeeting(app);
+    app.clock.set(at(2));
+    await pauseFor(app, 30);
+    await checkAt(app, at(10), freeMic);
+    app.clock.set(at(13));
+    await resume(app);
+    expect((await storedOpen(app, fired.id)).status).toBe('deferred');
+
+    await tickAt(app, at(14));
+    await settle();
+
+    expect((await storedOpen(app, fired.id)).status).toBe('pending');
+    expect(app.notifier.shown).toHaveLength(2);
+  });
+});
+
+describe('a deferred reminder made missed (GH-12 AC 10, FR-27, FR-5)', () => {
+  test('by the startup marking keeps deferredBecause', async () => {
+    const deferred = reminder({
+      scheduledFor: '2026-11-18T17:00:00.000Z',
+      fireTime: '2026-11-18T17:00:00.000Z',
+      status: 'deferred',
+      deferredBecause: 'meeting',
+    });
+    const app = await meetingApp({
+      data: dataFile({ exercises: [pushUps], reminders: [deferred] }),
+    });
+
+    await app.reminders.markOpenRemindersMissed(sessionStart);
+
+    const stored = await storedReminder(app, deferred.id);
+    expect(stored.status).toBe('missed');
+    expect(stored.deferredBecause).toBe('meeting');
+  });
+
+  test('by a long sleep keeps deferredBecause', async () => {
+    const app = await meetingApp();
+    const fired = await deferredByMeeting(app);
+    app.clock.set(at(1 + 60));
+
+    await app.reminders.wake(60 * MINUTE);
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('missed');
+    expect(instant(stored.missedAt)).toBe(at(61).getTime());
+    expect(stored.deferredBecause).toBe('meeting');
+  });
+});
+
+describe('events and log lines of meetings (GH-12 AC 5, AC 11, SPEC §7)', () => {
+  const streams: EventStream[] = [];
+
+  afterEach(async () => {
+    for (const stream of streams.splice(0)) await stream.close();
+  });
+
+  async function tab(app: TestApp): Promise<EventStream> {
+    const stream = await connectTab(app);
+    streams.push(stream);
+    return stream;
+  }
+
+  async function expectLatestState(
+    app: TestApp,
+    events: readonly SentEvent[],
+  ): Promise<void> {
+    expect(stateEvents(events).at(-1)).toEqual(await app.state());
+  }
+
+  test('a meeting starting sends state with the meeting', async () => {
+    const app = await meetingApp();
+    const stream = await tab(app);
+
+    await checkAt(app, at(-30), busyMic);
+
+    const events = await stream.eventsSoFar();
+    expect(stateEvents(events).at(-1)?.meeting.inMeeting).toBe(true);
+    await expectLatestState(app, events);
+  });
+
+  test('a meeting ending sends state without the meeting', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-30), busyMic);
+    await checkAt(app, at(-20), freeMic);
+    const stream = await tab(app);
+
+    await tickAt(app, at(-18));
+
+    const events = await stream.eventsSoFar();
+    expect(stateEvents(events).at(-1)?.meeting).toEqual(notInMeeting);
+    await expectLatestState(app, events);
+  });
+
+  test('a pending reminder deferred by a meeting sends changed: reminders and state', async () => {
+    const app = await meetingApp();
+    await fireFirst(app);
+    const stream = await tab(app);
+
+    await checkAt(app, at(1), busyMic);
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    expect(stateEvents(events).at(-1)?.openReminder?.status).toBe('deferred');
+    await expectLatestState(app, events);
+  });
+
+  test('a reminder created deferred sends changed: reminders and state', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-5), busyMic);
+    const stream = await tab(app);
+
+    await tickAt(app, firstDue);
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    expect(stateEvents(events).at(-1)?.openReminder?.status).toBe('deferred');
+    await expectLatestState(app, events);
+  });
+
+  test('a snooze ending in a meeting sends changed: reminders and state', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await app.reminders.snooze(fired.id);
+    await checkAt(app, at(5), busyMic);
+    const stream = await tab(app);
+
+    await tickAt(app, at(11));
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    expect(stateEvents(events).at(-1)?.openReminder?.status).toBe('deferred');
+    await expectLatestState(app, events);
+  });
+
+  test('a deferred reminder re-firing sends changed: reminders and state', async () => {
+    const app = await meetingApp();
+    await deferredByMeeting(app);
+    await checkAt(app, at(10), freeMic);
+    await tickAt(app, at(12));
+    const stream = await tab(app);
+
+    await tickAt(app, at(14));
+
+    const events = await stream.eventsSoFar();
+    expect(changedKinds(events)).toContain('reminders');
+    expect(stateEvents(events).at(-1)?.openReminder?.status).toBe('pending');
+    await expectLatestState(app, events);
+  });
+
+  test('a meeting start is logged once at info, naming no more than the matched name', async () => {
+    const app = await meetingApp();
+    const from = app.logger.lines.length;
+
+    await checkAt(app, at(-30), busyMic);
+    await checkAt(app, at(-29.5), busyMic);
+    await checkAt(app, at(-29), busyMic);
+
+    const logged = app.logger.lines.slice(from);
+    expect(logged.map(({ level }) => level)).toEqual(['info']);
+    expect(logged[0]?.message).toMatch(/meeting/i);
+  });
+
+  test('a meeting end is logged once at info', async () => {
+    const app = await meetingApp();
+    await checkAt(app, at(-30), busyMic);
+    await checkAt(app, at(-20), freeMic);
+    const from = app.logger.lines.length;
+
+    await tickAt(app, at(-18));
+    await tickAt(app, at(-17.75));
+    await checkAt(app, at(-17.5), freeMic);
+
+    const logged = app.logger.lines.slice(from);
+    expect(logged.map(({ level }) => level)).toEqual(['info']);
+    expect(logged[0]?.message).toMatch(/meeting/i);
+  });
+
+  test('a free check outside a meeting logs nothing', async () => {
+    const app = await meetingApp();
+    const from = app.logger.lines.length;
+
+    await checkAt(app, at(-30), freeMic);
+    await checkAt(app, at(-29.5), freeMic);
+
+    expect(app.logger.lines.slice(from)).toEqual([]);
   });
 });

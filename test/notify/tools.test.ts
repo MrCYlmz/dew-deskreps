@@ -316,3 +316,52 @@ describe('notify-send (AC 5)', () => {
     expect(programs.started).toEqual([]);
   });
 });
+
+// GH-12 AC 3 and AC 4 (SPEC §5, SR-10): pactl is looked up with the other
+// tools, by absolute path; whether its absence is a warning depends on
+// mic.enabled, so the startup raises pactl_missing, not the lookup.
+describe('pactl (GH-12 AC 3, AC 4)', () => {
+  test('is found in the absolute entries of PATH, by its absolute path', async () => {
+    const first = await binDir('notify-send', 'pw-play');
+    const second = await binDir('pactl');
+
+    const tools = await lookUp(`${first}:${second}`).tools;
+
+    expect(tools.pactl).toBe(join(second, 'pactl'));
+  });
+
+  test('the first entry that holds it wins', async () => {
+    const first = await binDir('pactl');
+    const second = await binDir('pactl');
+
+    const tools = await lookUp(`${first}:${second}`).tools;
+
+    expect(tools.pactl).toBe(join(first, 'pactl'));
+  });
+
+  test('a pactl only in a relative entry counts as missing', async () => {
+    const shadow = await binDir('pactl');
+
+    const tools = await lookUp(relative(process.cwd(), shadow)).tools;
+
+    expect(tools.pactl).toBeUndefined();
+  });
+
+  test('missing, it is undefined and the lookup adds no warning of its own', async () => {
+    const dir = await binDir('notify-send', 'pw-play');
+
+    const tools = await lookUp(dir).tools;
+
+    expect(tools.pactl).toBeUndefined();
+    expect(tools.warnings).toEqual([]);
+  });
+
+  test('the lookup never runs pactl', async () => {
+    const dir = await binDir('notify-send', 'pw-play', 'pactl');
+
+    const { tools, programs } = lookUp(dir);
+    await tools;
+
+    expect(programs.named('pactl')).toEqual([]);
+  });
+});
