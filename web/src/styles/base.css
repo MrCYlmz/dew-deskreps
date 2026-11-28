@@ -225,7 +225,7 @@ body {
   grid-column: 2;
 }
 
-/* ViewNav (molecule) */
+/* ViewNav (organism) */
 .view-nav__list {
   display: flex;
   gap: var(--space-1);

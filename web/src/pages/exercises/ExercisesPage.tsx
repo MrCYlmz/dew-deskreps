@@ -16,6 +16,12 @@ export function ExercisesPage({ viewModel, nav }: ExercisesPageProps) {
   useTabSignal(viewModel.reminderPending);
   return (
     <PageLayout title="DeskReps" nav={nav}>
+      {viewModel.streamClosed && (
+        <Alert>
+          Live updates stopped. Close other DeskReps tabs, then reload this
+          page.
+        </Alert>
+      )}
       {viewModel.status === 'loading' && <p>Loading…</p>}
       {viewModel.status === 'unreachable' && (
         <Alert>
@@ -25,12 +31,6 @@ export function ExercisesPage({ viewModel, nav }: ExercisesPageProps) {
       )}
       {viewModel.status === 'ready' && (
         <>
-          {viewModel.streamClosed && (
-            <Alert>
-              Live updates stopped. Close other DeskReps tabs, then reload this
-              page.
-            </Alert>
-          )}
           {viewModel.refetchFailed && (
             <Alert>
               Couldn’t refresh the exercises. Check that DeskReps is running,

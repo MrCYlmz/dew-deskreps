@@ -50,9 +50,15 @@ export interface ExercisesReady {
   onRemove: (exercise: Exercise) => void;
 }
 
+// Shown in every status (UI draft §2).
+interface ExercisesSignals {
+  reminderPending: boolean;
+  streamClosed: boolean;
+}
+
 export type ExercisesViewModel =
-  | { status: 'loading'; reminderPending: boolean }
-  | { status: 'unreachable'; reminderPending: boolean }
+  | ({ status: 'loading' } & ExercisesSignals)
+  | ({ status: 'unreachable' } & ExercisesSignals)
   | ExercisesReady;
 
 type RowAction = 'toggle' | 'remove';
@@ -306,8 +312,8 @@ export function useExercises(api: ApiClient): ExercisesViewModel {
   if (!exercises) {
     const reminderPending = state?.openReminder?.status === 'pending';
     return loadFailed
-      ? { status: 'unreachable', reminderPending }
-      : { status: 'loading', reminderPending };
+      ? { status: 'unreachable', reminderPending, streamClosed }
+      : { status: 'loading', reminderPending, streamClosed };
   }
 
   const { active, archived } = exerciseListsOf(exercises);

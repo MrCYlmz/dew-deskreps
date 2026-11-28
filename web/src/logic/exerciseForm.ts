@@ -33,7 +33,7 @@ const FORM_FIELDS: readonly ExerciseFormField[] = [
 ];
 
 // The labels without their "(optional)" or "(locked)" marker.
-export const exerciseFieldLabels: Record<ExerciseFormField, string> = {
+const exerciseFieldLabels: Record<ExerciseFormField, string> = {
   name: 'Name',
   unit: 'Unit',
   category: 'Category',
@@ -95,12 +95,6 @@ export function exerciseFormErrors(
     }
   }
   return errors;
-}
-
-export function firstInvalidField(
-  errors: ExerciseFormErrors,
-): ExerciseFormField | null {
-  return FORM_FIELDS.find((field) => errors[field] !== undefined) ?? null;
 }
 
 // The request builders take only values that passed `exerciseFormErrors`.
