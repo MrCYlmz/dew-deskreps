@@ -1,4 +1,4 @@
-import { act, cleanup, screen, waitFor, within } from '@testing-library/preact';
+import { act, cleanup, screen, within } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Reminder, StateResponse } from '../../../../src/api/contract';
 import { fakeDaemon } from '../../helpers/fakeApiClient';
@@ -273,19 +273,17 @@ describe('Meeting status live updates (AC 12, AC 5)', () => {
     expect(meetingLineText()).toBe('In meeting since 13:20 · source: mic');
   });
 
-  it('follows the state refetched after the stream reconnects', async () => {
+  // The daemon sends a `state` event on every connect (SPEC §7).
+  it('follows the state event sent after the stream reconnects', async () => {
     const daemon = fakeDaemon({
       state: stateWith({ nextDueAt: isoFromLocalTime(13, 35) }),
     });
     await renderToday(daemon);
-    await daemon.closeStream();
 
-    daemon.state = inMeetingAt1302();
     await daemon.reconnectStream();
+    await daemon.sendState(inMeetingAt1302());
 
-    await waitFor(() => {
-      expect(meetingLineText()).toBe('In meeting since 13:02 · source: mic');
-    });
+    expect(meetingLineText()).toBe('In meeting since 13:02 · source: mic');
   });
 
   it('keeps the last line received under the alert when live updates stop', async () => {
