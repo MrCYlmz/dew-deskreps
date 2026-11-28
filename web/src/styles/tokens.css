@@ -52,6 +52,12 @@
   /* Two pause forms fit side by side from a 600 px page width. */
   --pause-form-min-width: 17rem;
   --missed-text-min-width: 12rem;
+  /* GH-6: the WCAG 2.2 target size without relying on the label. */
+  --checkbox-size: 1.5rem;
+  /* GH-6: an exercise row's text column before its buttons wrap below it. */
+  --exercise-text-min-width: 12rem;
+  /* GH-6: two form fields side by side from a 600 px page width. */
+  --form-pair-min-width: 14rem;
 }
 
 @media (prefers-color-scheme: dark) {
