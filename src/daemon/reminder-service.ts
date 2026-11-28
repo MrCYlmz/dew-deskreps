@@ -161,6 +161,9 @@ export function createReminderService({
   let intervalStart = startedAt;
   let firedWith: { reminderId: string; values: FiredWith } | undefined;
   let lastNag: { reminderId: string; at: Date } | undefined;
+  // The reminder whose nag or missed write failed and was logged, until one
+  // of its nag or missed writes succeeds (AC 9).
+  let failureLoggedFor: string | undefined;
   let pausedUntil: Date | undefined;
   const resumedListeners: (() => void)[] = [];
   // A scheduler transition whose write failed, written with the next write
@@ -252,7 +255,8 @@ export function createReminderService({
   }
 
   // AC 9 (GH-8): a nag or missed step whose write failed is not kept, so a
-  // later tick takes it again. Resolves to whether it was written.
+  // later tick takes it again; a failure that repeats on each retry is logged
+  // once. Resolves to whether it was written.
   async function writeStep(
     next: DataFile,
     reminderId: string,
@@ -260,9 +264,12 @@ export function createReminderService({
   ): Promise<boolean> {
     try {
       await write(next);
+      if (failureLoggedFor === reminderId) failureLoggedFor = undefined;
       return true;
     } catch (error) {
       writeFailed = true;
+      if (failureLoggedFor === reminderId) return false;
+      failureLoggedFor = reminderId;
       logger.warn(
         `the ${stepName} of reminder ${reminderId} could not be saved: ${describeForLog(error)}`,
       );
