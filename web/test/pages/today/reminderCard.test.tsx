@@ -35,6 +35,7 @@ import {
   PLANK_ID,
   configWith,
   exerciseWith,
+  inMeetingSince,
   isoFromLocalTime,
   isoTomorrowAt,
   localMoment,
@@ -49,9 +50,16 @@ function withOpenReminder(
   reminder: Partial<Reminder>,
   options: Omit<Parameters<typeof fakeDaemon>[0] & object, 'state'> = {},
 ): FakeDaemon {
+  // A deferred reminder waits in the meeting that deferred it (GH-12 AC 12).
   return fakeDaemon({
     ...options,
-    state: stateWith({ openReminder: reminderWith(reminder), nextDueAt: null }),
+    state: stateWith({
+      openReminder: reminderWith(reminder),
+      nextDueAt: null,
+      ...(reminder.status === 'deferred' && {
+        meeting: inMeetingSince(isoFromLocalTime(9, 55)),
+      }),
+    }),
   });
 }
 

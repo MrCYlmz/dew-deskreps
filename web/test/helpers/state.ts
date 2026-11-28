@@ -42,6 +42,12 @@ export function stateWithSessionStartedAt(startedAt: string): StateResponse {
   };
 }
 
+// The state's `meeting` while the mic source sees a meeting that began at
+// `since` (AC 5).
+export function inMeetingSince(since: string): StateResponse['meeting'] {
+  return { inMeeting: true, since, source: 'mic' };
+}
+
 // Defaults to no open reminder, not paused, the next one due at 10:45.
 export function stateWith(overrides: Partial<StateResponse>): StateResponse {
   return {
