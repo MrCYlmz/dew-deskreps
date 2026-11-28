@@ -90,7 +90,7 @@ describe('unknown API routes (AC 26)', () => {
   test.each([
     ['PUT', '/api/state'],
     ['DELETE', '/api/entries'],
-    ['POST', '/api/exercises'],
+    ['PUT', '/api/exercises'],
     ['PUT', '/api/config'],
   ])(
     '%s %s, a method the route does not have, answers 404 not_found',

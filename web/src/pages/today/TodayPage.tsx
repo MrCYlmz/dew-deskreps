@@ -1,4 +1,4 @@
-import { useEffect } from 'preact/hooks';
+import type { ComponentChildren } from 'preact';
 import { Alert } from '../../components/atoms/Alert';
 import { Announcer } from '../../components/atoms/Announcer';
 import { WarningList } from '../../components/molecules/WarningList';
@@ -14,14 +14,13 @@ import { formatClockTime } from '../../logic/formatClockTime';
 import { formatDueTime } from '../../logic/formatDueTime';
 import { deferredWaitOf, meetingStatusDetail } from '../../logic/meetingStatus';
 import { usableSuggestionText } from '../../logic/suggestion';
+import { useTabSignal } from '../useTabSignal';
 import type { RefetchKind, TodayReady, TodayViewModel } from './useToday';
 
 interface TodayPageProps {
   viewModel: TodayViewModel;
+  nav: ComponentChildren;
 }
-
-const PLAIN_ICON = '/favicon.svg';
-const PENDING_ICON = '/favicon-pending.svg';
 
 const refetchSubjects: Record<RefetchKind, string> = {
   reminders: 'today’s missed reminders',
@@ -29,18 +28,7 @@ const refetchSubjects: Record<RefetchKind, string> = {
   config: 'the settings',
 };
 
-// A29, A38: the tab shows a pending reminder by its title and icon; the icon
-// only switches between the two static files (SR-23).
-function useTabSignal(pending: boolean): void {
-  useEffect(() => {
-    document.title = pending ? '(!) DeskReps' : 'DeskReps';
-    const icon =
-      document.head.querySelector<HTMLLinkElement>('link[rel="icon"]');
-    if (icon) icon.href = pending ? PENDING_ICON : PLAIN_ICON;
-  }, [pending]);
-}
-
-export function TodayPage({ viewModel }: TodayPageProps) {
+export function TodayPage({ viewModel, nav }: TodayPageProps) {
   useTabSignal(
     viewModel.status === 'ready' &&
       viewModel.state.openReminder?.status === 'pending',
@@ -48,6 +36,7 @@ export function TodayPage({ viewModel }: TodayPageProps) {
   return (
     <PageLayout
       title="DeskReps"
+      nav={nav}
       summary={
         viewModel.status === 'ready' && (
           <SessionSummary startedAt={viewModel.state.session.startedAt} />

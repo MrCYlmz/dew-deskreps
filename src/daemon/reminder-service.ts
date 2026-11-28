@@ -14,6 +14,7 @@ import {
   type Meeting,
 } from '../domain/meetings.js';
 import type {
+  ChangeKind,
   Clock,
   LiveUpdates,
   Logger,
@@ -52,6 +53,8 @@ export type RefusalCode =
   | 'reminder_not_open'
   | 'no_suggestion'
   | 'exercise_archived'
+  | 'exercise_name_taken'
+  | 'exercise_has_entries'
   | 'limit_reached'
   | 'not_paused'
   | 'storage_error';
@@ -108,6 +111,13 @@ export interface ReminderFilter extends HistoryWindow {
   status?: ReminderStatus | undefined;
 }
 
+// What a request's change makes of the stored data: `next` is written, and
+// undefined writes nothing; `answer` is what the request resolves to.
+export interface DataChange<T> {
+  next: DataFile | undefined;
+  answer: T;
+}
+
 export interface ReminderService {
   // One scheduler step (SPEC §4.1 timing); resolves even when its write
   // fails (§3.5).
@@ -127,6 +137,13 @@ export interface ReminderService {
   // Resolves to the pause's end.
   pause(request: PauseRequest): Promise<Date>;
   resume(): Promise<void>;
+  // A request's change of stored data of `kind`, run in turn with every other
+  // change on the data the one before left. The write is all or nothing; once
+  // written, `kind` is published as changed.
+  changeData<T>(
+    kind: ChangeKind,
+    change: (data: DataFile, now: Date) => DataChange<T>,
+  ): Promise<T>;
   isPaused(): boolean;
   // Runs after each manual resume and each resume at `until`, once the
   // resume's changes are made; not when a long sleep ends a pause.
@@ -965,6 +982,16 @@ export function createReminderService({
           await deferPending();
         }
         followMeeting(now);
+      }),
+
+    changeData: (kind, change) =>
+      serialized(async () => {
+        const { next, answer } = change(current(), clock.now());
+        if (next !== undefined) {
+          await writeRequest(next);
+          events.changed(kind);
+        }
+        return answer;
       }),
 
     isPaused: () => pausedUntil !== undefined,

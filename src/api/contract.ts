@@ -251,6 +251,79 @@ export const ExercisesResponseSchema = z.strictObject({
 });
 export type ExercisesResponse = z.infer<typeof ExercisesResponseSchema>;
 
+// Control characters are refused before trimming, so a tab or newline at
+// either end is refused rather than trimmed away (A32); the 1–60 bound holds
+// for the trimmed name (§3.3).
+const ExerciseNameSchema = z
+  .string()
+  .refine((name) => !CONTROL_CHARACTER.test(name), {
+    error: 'must not contain control characters',
+  })
+  .trim()
+  .min(1)
+  .max(60);
+
+// POST /api/exercises
+// 201. `favorite` and `disabled` default to false. A name another exercise
+// has, archived ones included, is 409 exercise_name_taken; exercise number
+// 501 is 409 limit_reached (A1, A25).
+
+export const PostExerciseRequestSchema = z
+  .strictObject({
+    name: ExerciseNameSchema,
+    unit: UnitSchema,
+    category: CategorySchema,
+    defaultTarget: boundedInteger(1, 1000),
+    maxTarget: boundedInteger(1, 1000).optional(),
+    dailyGoal: boundedInteger(1, 10_000).optional(),
+    favorite: z.boolean().optional(),
+    disabled: z.boolean().optional(),
+  })
+  .refine(
+    ({ defaultTarget, maxTarget }) =>
+      maxTarget === undefined || maxTarget >= defaultTarget,
+    { path: ['maxTarget'], error: 'must not be below defaultTarget' },
+  );
+export type PostExerciseRequest = z.infer<typeof PostExerciseRequestSchema>;
+
+export const PostExerciseResponseSchema = ExerciseSchema;
+export type PostExerciseResponse = z.infer<typeof PostExerciseResponseSchema>;
+
+// PATCH /api/exercises/:id
+// Any non-empty subset; null clears `maxTarget` or `dailyGoal`. `active` only
+// archives: unarchiving is post-MVP (#36). The service refuses `maxTarget`
+// below `defaultTarget` after the change with invalid_request, a PATCH of an
+// archived exercise with 409 exercise_archived, a taken name with 409
+// exercise_name_taken and a unit change on an exercise with entries with 409
+// exercise_has_entries (FR-14, A1).
+
+export const ExerciseIdParamsSchema = z.strictObject({
+  id: z.uuid(),
+});
+export type ExerciseIdParams = z.infer<typeof ExerciseIdParamsSchema>;
+
+export const PatchExerciseRequestSchema = z
+  .strictObject({
+    name: ExerciseNameSchema.optional(),
+    unit: UnitSchema.optional(),
+    category: CategorySchema.optional(),
+    defaultTarget: boundedInteger(1, 1000).optional(),
+    maxTarget: boundedInteger(1, 1000).nullable().optional(),
+    dailyGoal: boundedInteger(1, 10_000).nullable().optional(),
+    favorite: z.boolean().optional(),
+    disabled: z.boolean().optional(),
+    active: z
+      .literal(false, { error: 'must be false: unarchiving is not supported' })
+      .optional(),
+  })
+  .refine((changes) => Object.keys(changes).length > 0, {
+    error: 'must name at least one field to change',
+  });
+export type PatchExerciseRequest = z.infer<typeof PatchExerciseRequestSchema>;
+
+export const PatchExerciseResponseSchema = ExerciseSchema;
+export type PatchExerciseResponse = z.infer<typeof PatchExerciseResponseSchema>;
+
 // GET /api/entries
 // `from` and `to` are local dates, both inclusive, by the entry's `at` (§3.4).
 
