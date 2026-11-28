@@ -43,8 +43,9 @@ interface ActiveExercisesProps {
   // In the order shown.
   exercises: readonly Exercise[];
   panel: ExercisePanel | null;
-  // While a save is in flight, Add and every Edit are busy too, so no second
-  // form opens and the save's answer always has its form to land in.
+  // While a save is in flight, Add, every Edit and every Remove are busy too,
+  // so no other form or confirmation opens and the save's answer always has
+  // its form to land in.
   formBusy: boolean;
   formFailure: ShownFormFailure | null;
   rowStatus: (exerciseId: string) => ExerciseRowStatus;
@@ -202,7 +203,7 @@ export function ActiveExercises({
                         </Button>
                         <Button
                           ref={targetRef({ kind: 'remove', exerciseId: id })}
-                          busy={status.toggleBusy}
+                          busy={status.toggleBusy || formBusy}
                           label={`Remove, ${name}`}
                           onClick={() => {
                             onOpen({ kind: 'remove', exerciseId: id });
