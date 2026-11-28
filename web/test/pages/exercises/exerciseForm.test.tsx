@@ -1031,6 +1031,40 @@ describe('Form in flight (AC 10)', () => {
     expect(fields.name()).toHaveValue('Lungess');
   });
 
+  // decisions.md, review round 1 minor 2.
+  it('makes the other rows’ Edit and Add exercise busy while an edit is saved, so no second form opens', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ exercises: [pushUps, squats] });
+    daemon.api.updateExercise.mockReturnValue(new Promise(() => undefined));
+    await renderExercises(daemon);
+
+    const fields = await openEdit(user, 'Push-ups');
+    await user.clear(fields.defaultTarget());
+    await user.type(fields.defaultTarget(), '20');
+    await user.click(submitButton(editForm('Push-ups'), 'Save'));
+
+    expect(button('Edit, Squats')).toHaveAttribute('aria-disabled', 'true');
+    expect(button('Add exercise')).toHaveAttribute('aria-disabled', 'true');
+    await user.click(button('Edit, Squats'));
+    await user.click(button('Add exercise'));
+    expect(screen.getAllByRole('form')).toEqual([editForm('Push-ups')]);
+  });
+
+  it('makes every row’s Edit busy while an add is saved, so no second form opens', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ exercises: [pushUps, squats] });
+    daemon.api.addExercise.mockReturnValue(new Promise(() => undefined));
+    await renderExercises(daemon);
+
+    await fillAdd(user, { name: 'Lunges', defaultTarget: '10' });
+    await user.click(submitButton(addForm(), 'Add exercise'));
+
+    expect(button('Edit, Push-ups')).toHaveAttribute('aria-disabled', 'true');
+    expect(button('Edit, Squats')).toHaveAttribute('aria-disabled', 'true');
+    await user.click(button('Edit, Push-ups'));
+    expect(screen.getAllByRole('form')).toEqual([addForm()]);
+  });
+
   it('ignores another submit, Cancel and Escape while the save is in flight', async () => {
     const user = userEvent.setup();
     const daemon = fakeDaemon({ exercises: [pushUps] });

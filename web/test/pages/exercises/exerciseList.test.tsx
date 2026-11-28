@@ -122,6 +122,35 @@ describe('Exercises view loading (AC 13)', () => {
     },
   );
 
+  // decisions.md, review round 1 minor 1: in every status (UI draft §2).
+  it('shows the live updates stopped alert while the list is still loading', async () => {
+    const daemon = fakeDaemon();
+    daemon.api.getExercises.mockReturnValue(new Promise(() => undefined));
+    startAt('#/exercises');
+    render(<App api={daemon.api} />);
+    await waitFor(() => {
+      expect(daemon.api.subscribe).toHaveBeenCalled();
+    });
+
+    await daemon.closeStream();
+
+    expect(await findAlertWithText(liveUpdatesStopped)).toBeInTheDocument();
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+  });
+
+  it('shows the live updates stopped alert next to the unreachable message', async () => {
+    const daemon = fakeDaemon();
+    daemon.api.getExercises.mockRejectedValue(daemonUnreachable());
+    startAt('#/exercises');
+    render(<App api={daemon.api} />);
+    await findAlertWithText(unreachableOnLoad);
+
+    await daemon.closeStream();
+
+    expect(await findAlertWithText(liveUpdatesStopped)).toBeInTheDocument();
+    expect(alertWithText(unreachableOnLoad)).toBeInTheDocument();
+  });
+
   it('shows the session summary on Today only, not on Exercises', async () => {
     await renderExercises(fakeDaemon());
 
