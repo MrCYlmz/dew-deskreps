@@ -326,13 +326,32 @@ describe('a wake after a sleep shorter than intervalMinutes (AC 12, FR-5)', () =
   });
 
   test('an open pending reminder stays pending after a sleep 15 s shorter than intervalMinutes', async () => {
-    const app = await scheduled();
+    // With nags every 60 min the sleep passes a nag time but not the missed
+    // time, so the wake nags once (GH-8 AC 7) instead of marking it missed.
+    const app = await scheduled({ ...testConfig, nagRepeatMinutes: 60 });
     await app.clock.runFor(65 * MINUTE);
     const fired = await openReminder(app);
 
     await sleepUntilTick(app, 60 * MINUTE - SCHEDULER_TICK_MS);
 
-    expect(await openReminder(app)).toEqual(fired);
+    const after = await openReminder(app);
+    expect(after.id).toBe(fired.id);
+    expect(after.status).toBe('pending');
+    expect(after.nagCount).toBe(1);
+  });
+
+  test('an open pending reminder whose missed time passed during the sleep is missed at the wake', async () => {
+    const app = await scheduled();
+    await app.clock.runFor(65 * MINUTE);
+    const fired = await openReminder(app);
+
+    const wake = await sleepUntilTick(app, 30 * MINUTE);
+
+    const [stored] = (await app.stored()).reminders;
+    expect(stored?.id).toBe(fired.id);
+    expect(stored?.status).toBe('missed');
+    expect(instant(stored?.missedAt)).toBe(wake);
+    expect(stored?.nagCount).toBe(1);
   });
 
   test('a pause whose until passed during the sleep ends on the first tick with the resume rules', async () => {
