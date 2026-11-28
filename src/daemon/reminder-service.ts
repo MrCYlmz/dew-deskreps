@@ -835,8 +835,13 @@ export function createReminderService({
           exerciseId: changes.exerciseId ?? entry.exerciseId,
           amount: changes.amount ?? entry.amount,
           ...(sets !== null && sets !== undefined && { sets }),
-          // SR-5: the normal form, so a long fraction does not grow the file.
-          at: time === undefined ? entry.at : new Date(time).toISOString(),
+          // SR-5: a new instant in the normal form, so a long fraction does
+          // not grow the file; the stored instant keeps its stored form
+          // (A33), so naming it again is no change.
+          at:
+            time === undefined || time === Date.parse(entry.at)
+              ? entry.at
+              : new Date(time).toISOString(),
           ...(entry.reminderId !== undefined && {
             reminderId: entry.reminderId,
           }),
