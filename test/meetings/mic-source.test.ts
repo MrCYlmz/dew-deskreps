@@ -579,3 +579,48 @@ describe('what the mic source logs (SPEC §6, SR-19)', () => {
     }
   });
 });
+
+// GH-12 review round 1 (decisions.md, backend 2 and 4, security L1).
+describe('a poll that ends unusually (review round 1)', () => {
+  test('a poll still running when the source is stopped reports nothing once it ends', async () => {
+    const busy = await pactlOutput('chrome-unmuted');
+    const { poll, programs, reports } = setUp({ answer: () => undefined });
+    await poll();
+    const running = onlyOne(programs.named('pactl'));
+
+    for (const stop of stops.splice(0)) stop();
+    running.end(succeeded(busy));
+    await settle();
+
+    expect(reports).toEqual([]);
+  });
+
+  test('a poll ended by SIGINT, as the daemon stop ends it, is no failure', async () => {
+    const { poll, programs, source, logger, warningChanges, reports } = setUp({
+      answer: () => undefined,
+    });
+    await poll();
+
+    onlyOne(programs.named('pactl')).end({
+      kind: 'signalled',
+      signal: 'SIGINT',
+      stdout: '',
+    });
+    await settle();
+
+    expect(source.warnings()).toEqual([]);
+    expect(warningChanges()).toBe(0);
+    expect(logger.messages('warn')).toEqual([]);
+    expect(reports).toEqual([]);
+  });
+
+  test('a poll killed with SIGKILL after ignoring the timeout counts as failed (security L1)', async () => {
+    const { poll, answerWith, source } = setUp();
+    await poll();
+
+    answerWith(() => ({ kind: 'signalled', signal: 'SIGKILL', stdout: '' }));
+    await poll();
+
+    expect(source.warnings()).toEqual(['mic_check_failed']);
+  });
+});

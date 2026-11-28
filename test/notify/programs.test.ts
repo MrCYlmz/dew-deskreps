@@ -1,5 +1,6 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, onTestFinished, test } from 'vitest';
 
+import { CHILD_KILL_GRACE_MS } from '../../src/config.js';
 import { runProgram } from '../../src/notify/programs.js';
 
 // GH-4 AC 4 (SR-8): the one place that starts external programs. These tests
@@ -109,4 +110,28 @@ describe('runProgram (AC 4)', () => {
 
     expect((await run.exit).kind).toBe('signalled');
   });
+
+  // GH-12 security L1: a program that ignores the timeout's SIGTERM would
+  // never settle, so after a short grace it gets SIGKILL. The timeout leaves
+  // Node time to install its SIGTERM handler first.
+  test(
+    'a program that ignores SIGTERM at its timeout is killed with SIGKILL after the grace',
+    async () => {
+      const run = runProgram(
+        node,
+        script("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"),
+        { timeoutMs: 1_000 },
+      );
+      // A run that fails here must not leave the program behind.
+      onTestFinished(() => {
+        run.kill('SIGKILL');
+      });
+
+      expect(await run.exit).toMatchObject({
+        kind: 'signalled',
+        signal: 'SIGKILL',
+      });
+    },
+    1_000 + CHILD_KILL_GRACE_MS + 5_000,
+  );
 });

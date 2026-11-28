@@ -4027,3 +4027,29 @@ describe('events and log lines of meetings (GH-12 AC 5, AC 11, SPEC §7)', () =>
     expect(app.logger.lines.slice(from)).toEqual([]);
   });
 });
+
+// GH-12 review round 1, backend 1 (decisions.md): the meeting's end counts
+// at resume even when no tick fell between the end and the resume.
+describe('a resume after a meeting ended, before any tick (review round 1)', () => {
+  test('the pending reminder re-fires at resume instead of being deferred', async () => {
+    const app = await meetingApp();
+    const fired = await fireFirst(app);
+    app.clock.set(at(1));
+    await pauseFor(app, 60);
+    await checkAt(app, at(2), busyMic);
+    await checkAt(app, at(10), freeMic);
+    // The meeting ended at +12; no tick ran since the free check.
+    app.clock.set(at(12 + 6 / 60));
+
+    await resume(app);
+    await settle();
+
+    const stored = await storedOpen(app, fired.id);
+    expect(stored.status).toBe('pending');
+    expect(stored.deferredBecause).toBeUndefined();
+    expect(instant(stored.firedAt)).toBe(at(12 + 6 / 60).getTime());
+    expect(app.notifier.shown).toHaveLength(2);
+    expect(app.sound.plays).toBe(2);
+    expect(await meetingOf(app)).toEqual(notInMeeting);
+  });
+});
