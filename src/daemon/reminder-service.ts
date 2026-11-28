@@ -680,15 +680,19 @@ export function createReminderService({
 
   // FR-12, FR-28: a nag is due nagRepeatMinutes after the later of firedAt
   // and the last nag; with no nag left the reminder becomes missed instead.
-  // Each step counts from its own time, so a wake takes one step (FR-5).
+  // SPEC §4.1 timing: one step per tick; once the time it would have become
+  // missed without a gap has passed, it becomes missed without a nag.
   async function nagOrMarkMissed(
     data: DataFile,
     reminder: Reminder,
     now: Date,
   ): Promise<void> {
     const { nagRepeatMinutes, maxNags } = firedValues(reminder);
-    if (now < minutesAfter(nagClockStart(reminder), nagRepeatMinutes)) return;
-    if (reminder.nagCount < maxNags) {
+    const clockStart = nagClockStart(reminder);
+    if (now < minutesAfter(clockStart, nagRepeatMinutes)) return;
+    const stepsLeft = Math.max(maxNags - reminder.nagCount, 0) + 1;
+    const missedTime = minutesAfter(clockStart, nagRepeatMinutes * stepsLeft);
+    if (now < missedTime) {
       const nag: Reminder = { ...reminder, nagCount: reminder.nagCount + 1 };
       if (!(await writeStep(withReminder(data, nag), reminder.id, 'nag'))) {
         return;
