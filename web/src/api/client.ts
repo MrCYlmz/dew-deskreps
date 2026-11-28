@@ -5,7 +5,9 @@ import {
   DoneResponseSchema,
   ErrorBodySchema,
   ExercisesResponseSchema,
+  PatchExerciseResponseSchema,
   PauseResponseSchema,
+  PostExerciseResponseSchema,
   RemindersResponseSchema,
   SkipResponseSchema,
   SnoozeResponseSchema,
@@ -16,8 +18,12 @@ import {
   type DoneResponse,
   type ErrorCode,
   type ExercisesResponse,
+  type PatchExerciseRequest,
+  type PatchExerciseResponse,
   type PauseRequest,
   type PauseResponse,
+  type PostExerciseRequest,
+  type PostExerciseResponse,
   type RemindersResponse,
   type SkipRequest,
   type SkipResponse,
@@ -61,20 +67,32 @@ export interface ApiClient {
   done(reminderId: string): Promise<DoneResponse>;
   snooze(reminderId: string): Promise<SnoozeResponse>;
   skip(reminderId: string, request: SkipRequest): Promise<SkipResponse>;
+  addExercise(request: PostExerciseRequest): Promise<PostExerciseResponse>;
+  // Edit, disable or enable, and remove (`active: false`) alike.
+  updateExercise(
+    exerciseId: string,
+    request: PatchExerciseRequest,
+  ): Promise<PatchExerciseResponse>;
   pause(request: PauseRequest): Promise<PauseResponse>;
   resume(): Promise<void>;
   // Opens the one EventSource; the returned function closes it.
   subscribe(handlers: EventHandlers): () => void;
 }
 
-async function send(path: string, body?: object): Promise<Response> {
+type WriteMethod = 'POST' | 'PATCH';
+
+async function send(
+  path: string,
+  body?: object,
+  method: WriteMethod = 'POST',
+): Promise<Response> {
   try {
     return await fetch(
       path,
       body === undefined
         ? undefined
         : {
-            method: 'POST',
+            method,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
           },
@@ -105,8 +123,9 @@ async function request<Schema extends z.ZodType>(
   schema: Schema,
   path: string,
   body?: object,
+  method?: WriteMethod,
 ): Promise<z.infer<Schema>> {
-  const response = await send(path, body);
+  const response = await send(path, body, method);
   if (!response.ok) throw await failureOf(response);
   const parsed = schema.safeParse(await readJson(response));
   if (!parsed.success) throw new ApiError({ kind: 'unreadable' });
@@ -158,6 +177,15 @@ export function createApiClient(): ApiClient {
         SkipResponseSchema,
         reminderPath(reminderId, 'skip'),
         skipRequest,
+      ),
+    addExercise: (exerciseRequest) =>
+      request(PostExerciseResponseSchema, '/api/exercises', exerciseRequest),
+    updateExercise: (exerciseId, exerciseRequest) =>
+      request(
+        PatchExerciseResponseSchema,
+        `/api/exercises/${encodeURIComponent(exerciseId)}`,
+        exerciseRequest,
+        'PATCH',
       ),
     pause: (pauseRequest) =>
       request(PauseResponseSchema, '/api/pause', pauseRequest),

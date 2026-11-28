@@ -6,12 +6,18 @@ interface FieldProps {
   type: 'text' | 'number' | 'time';
   hint?: string | undefined;
   error?: string | null | undefined;
+  // Without it the input keeps what the user types on its own.
+  value?: string;
+  // Renders a select of these values in place of the input.
+  options?: readonly string[] | undefined;
+  readOnly?: boolean;
   min?: number;
   max?: number;
   step?: number;
   inputMode?: 'numeric';
   maxLength?: number;
   onInput?: (value: string) => void;
+  // The input's; a select takes none.
   ref?: Ref<HTMLInputElement> | undefined;
 }
 
@@ -20,6 +26,9 @@ export function Field({
   type,
   hint,
   error,
+  value,
+  options,
+  readOnly,
   min,
   max,
   step,
@@ -34,29 +43,44 @@ export function Field({
   const describedBy = [hint && hintId, error && errorId]
     .filter(Boolean)
     .join(' ');
-  // Preact types each input type apart, so the shared attributes are spread
-  // into one element per type.
-  const input = {
-    ref: ref ?? null,
+  const shared = {
     id,
     class: 'field__input',
+    value,
+    'aria-invalid': error ? ('true' as const) : undefined,
+    'aria-describedby': describedBy || undefined,
+    onInput: (event: {
+      currentTarget: HTMLInputElement | HTMLSelectElement;
+    }) => {
+      onInput?.(event.currentTarget.value);
+    },
+  };
+  // Preact types each input type apart, so the input's attributes are spread
+  // into one element per type.
+  const input = {
+    ...shared,
+    ref: ref ?? null,
+    readOnly,
     min,
     max,
     step,
     inputMode,
     maxLength,
-    'aria-invalid': error ? ('true' as const) : undefined,
-    'aria-describedby': describedBy || undefined,
-    onInput: (event: { currentTarget: HTMLInputElement }) => {
-      onInput?.(event.currentTarget.value);
-    },
   };
   return (
     <div class="field">
       <label class="field__label" for={id}>
         {label}
       </label>
-      {type === 'number' ? (
+      {options ? (
+        <select {...shared}>
+          {options.map((option) => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </select>
+      ) : type === 'number' ? (
         <input type="number" {...input} />
       ) : type === 'time' ? (
         <input type="time" {...input} />

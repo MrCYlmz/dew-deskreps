@@ -8,7 +8,9 @@ import type {
 import { ApiError, createApiClient } from '../../src/api/client';
 import {
   MISSED_REMINDER_ID,
+  NEW_EXERCISE_ID,
   OPEN_REMINDER_ID,
+  PUSH_UPS_ID,
   configWith,
   isoFromLocalTime,
   missedReminderWith,
@@ -474,5 +476,221 @@ describe('createApiClient writes', () => {
     answeringText('<html>Bad gateway</html>', 502);
 
     await failureOf(createApiClient().skip(OPEN_REMINDER_ID, {}));
+  });
+});
+
+describe('createApiClient exercise writes (GH-6 AC 1, 2)', () => {
+  const lunges = {
+    ...pushUps,
+    id: NEW_EXERCISE_ID,
+    name: 'Lunges',
+    category: 'legs',
+    defaultTarget: 10,
+    maxTarget: 20,
+  } as const;
+
+  it('sends Add as POST /api/exercises with the request as JSON and resolves with the stored exercise', async () => {
+    const fetchMock = answeringJson(lunges, 201);
+    const request = {
+      name: 'Lunges',
+      unit: 'reps',
+      category: 'legs',
+      defaultTarget: 10,
+      maxTarget: 20,
+      disabled: false,
+    } as const;
+
+    await expect(createApiClient().addExercise(request)).resolves.toEqual(
+      lunges,
+    );
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/exercises');
+    expect(sent.method).toBe('POST');
+    expect(sent.contentType).toBe('application/json');
+    expect(JSON.parse(sent.body ?? 'null')).toEqual(request);
+  });
+
+  it('sends a change as PATCH /api/exercises/:id with only the given fields and resolves with the stored exercise', async () => {
+    const disabled = { ...pushUps, disabled: true };
+    const fetchMock = answeringJson(disabled);
+
+    await expect(
+      createApiClient().updateExercise(PUSH_UPS_ID, { disabled: true }),
+    ).resolves.toEqual(disabled);
+
+    expect(await sentRequest(fetchMock)).toEqual({
+      path: `/api/exercises/${PUSH_UPS_ID}`,
+      query: {},
+      method: 'PATCH',
+      contentType: 'application/json',
+      body: '{"disabled":true}',
+    });
+  });
+
+  it('sends a cleared max target as null', async () => {
+    const fetchMock = answeringJson(pushUps);
+
+    await createApiClient().updateExercise(PUSH_UPS_ID, { maxTarget: null });
+
+    const sent = await sentRequest(fetchMock);
+    expect(JSON.parse(sent.body ?? 'null')).toEqual({ maxTarget: null });
+  });
+
+  it('sends Remove as PATCH with { active: false }', async () => {
+    const fetchMock = answeringJson({ ...pushUps, active: false });
+
+    await createApiClient().updateExercise(PUSH_UPS_ID, { active: false });
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.method).toBe('PATCH');
+    expect(JSON.parse(sent.body ?? 'null')).toEqual({ active: false });
+  });
+
+  it('puts the exercise id into the path encoded', async () => {
+    const fetchMock = answeringJson(pushUps);
+
+    await createApiClient().updateExercise('a/b?c', { disabled: false });
+
+    const [input] = fetchMock.mock.calls[0] ?? [];
+    const url =
+      input instanceof Request
+        ? input.url
+        : input instanceof URL
+          ? input.href
+          : (input ?? '');
+    expect(url.endsWith('/api/exercises/a%2Fb%3Fc')).toBe(true);
+  });
+
+  const exerciseWrites = [
+    {
+      write: 'addExercise',
+      call: () =>
+        createApiClient().addExercise({
+          name: 'Lunges',
+          unit: 'reps',
+          category: 'legs',
+          defaultTarget: 10,
+        }),
+    },
+    {
+      write: 'updateExercise',
+      call: () =>
+        createApiClient().updateExercise(PUSH_UPS_ID, { disabled: true }),
+    },
+  ];
+
+  describe.each(exerciseWrites)(
+    '$write with an answer that breaks the contract',
+    ({ call }) => {
+      it('rejects as unreadable when a field is missing', async () => {
+        answeringJson({ ...pushUps, hasEntries: undefined });
+
+        expect((await failureOf(call())).failure).toEqual({
+          kind: 'unreadable',
+        });
+      });
+
+      it('rejects as unreadable when a field has the wrong type', async () => {
+        answeringJson({ ...pushUps, defaultTarget: '15' });
+
+        expect((await failureOf(call())).failure).toEqual({
+          kind: 'unreadable',
+        });
+      });
+
+      it('rejects as unreadable when the exercise is wrapped in another object', async () => {
+        answeringJson({ exercise: pushUps });
+
+        expect((await failureOf(call())).failure).toEqual({
+          kind: 'unreadable',
+        });
+      });
+
+      it('rejects as unreadable when the body is not JSON', async () => {
+        answeringText('<html>Bad gateway</html>');
+
+        expect((await failureOf(call())).failure).toEqual({
+          kind: 'unreadable',
+        });
+      });
+    },
+  );
+
+  it.each([
+    {
+      code: 'exercise_name_taken',
+      status: 409,
+      message: 'Another exercise is called Push-ups',
+    },
+    {
+      code: 'limit_reached',
+      status: 409,
+      message: 'At most 500 exercises can be stored',
+    },
+    {
+      code: 'invalid_request',
+      status: 400,
+      message: 'maxTarget must not be below defaultTarget',
+    },
+  ] as const)(
+    "rejects Add with the daemon's $code and message",
+    async ({ code, status, message }) => {
+      answeringJson({ error: { code, message } }, status);
+
+      expect(
+        (
+          await failureOf(
+            createApiClient().addExercise({
+              name: 'Push-ups',
+              unit: 'reps',
+              category: 'push',
+              defaultTarget: 15,
+            }),
+          )
+        ).failure,
+      ).toEqual({ kind: 'daemon', code, message });
+    },
+  );
+
+  it.each([
+    {
+      code: 'exercise_has_entries',
+      status: 409,
+      message: 'The unit cannot change once the exercise has entries',
+    },
+    {
+      code: 'exercise_archived',
+      status: 409,
+      message: 'The exercise is archived',
+    },
+    { code: 'not_found', status: 404, message: 'The exercise does not exist' },
+  ] as const)(
+    "rejects a change with the daemon's $code and message",
+    async ({ code, status, message }) => {
+      answeringJson({ error: { code, message } }, status);
+
+      expect(
+        (
+          await failureOf(
+            createApiClient().updateExercise(PUSH_UPS_ID, { unit: 'seconds' }),
+          )
+        ).failure,
+      ).toEqual({ kind: 'daemon', code, message });
+    },
+  );
+
+  it('rejects an exercise write as unreachable when the daemon cannot be reached', async () => {
+    vi.stubGlobal('fetch', () =>
+      Promise.reject(new TypeError('Failed to fetch')),
+    );
+
+    expect(
+      (
+        await failureOf(
+          createApiClient().updateExercise(PUSH_UPS_ID, { active: false }),
+        )
+      ).failure,
+    ).toEqual({ kind: 'unreachable' });
   });
 });
