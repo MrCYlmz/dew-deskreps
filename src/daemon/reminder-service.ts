@@ -961,6 +961,8 @@ export function createReminderService({
           throw new RequestRefused('not_paused', 'Reminders are not paused');
         }
         const now = clock.now();
+        // A meeting whose release ran out since the last tick has ended.
+        followMeeting(now);
         const data = current();
         const refire = resumedReminder(data, now);
         if (refire !== undefined) {

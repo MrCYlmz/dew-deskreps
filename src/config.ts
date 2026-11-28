@@ -35,6 +35,9 @@ export const SET_ASIDE_INVALID_FILES = 5;
 // SPEC §5 degraded operation (A18): short-lived external programs are killed
 // after this.
 export const CHILD_TIMEOUT_MS = 5_000;
+// Security L1 (GH-12): how long a program may outlive its timeout's SIGTERM
+// before it gets SIGKILL.
+export const CHILD_KILL_GRACE_MS = 2_000;
 // AC 16: how long the stop waits for children after SIGINT before SIGKILL.
 export const CHILD_STOP_WAIT_MS = 5_000;
 // SR-8: the most output kept from a child; the tools print a few lines.

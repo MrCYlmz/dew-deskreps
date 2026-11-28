@@ -106,6 +106,7 @@ export function createMicSource({
       // AC 3: at most one poll at a time; an interval that finds one still
       // running is skipped.
       let polling = false;
+      let stopped = false;
 
       async function poll(): Promise<void> {
         if (polling || !config().meetings.mic.enabled) return;
@@ -114,7 +115,9 @@ export function createMicSource({
           const exit = await run(file, PACTL_ARGS, {
             timeoutMs: CHILD_TIMEOUT_MS,
           }).exit;
-          // SIGINT comes only from the daemon's stop, which is no failure.
+          // A poll that ends after the stop changes nothing. SIGINT comes
+          // only from the daemon's stop, which is no failure.
+          if (stopped) return;
           if (exit.kind === 'signalled' && exit.signal === 'SIGINT') return;
           const check = followOutcome(outcomeOf(exit));
           if (check !== undefined) await report(check);
@@ -123,10 +126,14 @@ export function createMicSource({
         }
       }
 
-      return clock.every(
+      const cancel = clock.every(
         config().meetings.mic.pollSeconds * MS_PER_SECOND,
         poll,
       );
+      return () => {
+        stopped = true;
+        cancel();
+      };
     },
 
     warnings: () => (checkFailed ? ['mic_check_failed'] : []),

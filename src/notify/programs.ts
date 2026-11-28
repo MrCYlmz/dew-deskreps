@@ -1,7 +1,12 @@
 import { spawn } from 'node:child_process';
 
-import { MAX_CHILD_OUTPUT_BYTES } from '../config.js';
-import type { ProgramExit, ProgramRun, RunProgram } from '../domain/ports.js';
+import { CHILD_KILL_GRACE_MS, MAX_CHILD_OUTPUT_BYTES } from '../config.js';
+import type {
+  ProgramExit,
+  ProgramRun,
+  RunProgram,
+  StopSignal,
+} from '../domain/ports.js';
 
 export type {
   ProgramExit,
@@ -19,6 +24,18 @@ export const runProgram: RunProgram = (file, args, options = {}) => {
     env: { ...process.env, ...options.env },
     ...(options.timeoutMs !== undefined && { timeout: options.timeoutMs }),
   });
+  // Security L1 (GH-12): a program that ignores the timeout's SIGTERM would
+  // never settle its exit, so it gets SIGKILL once the grace has passed.
+  if (options.timeoutMs !== undefined) {
+    const killAt = AbortSignal.timeout(options.timeoutMs + CHILD_KILL_GRACE_MS);
+    const kill = () => {
+      child.kill('SIGKILL');
+    };
+    killAt.addEventListener('abort', kill, { once: true });
+    child.once('close', () => {
+      killAt.removeEventListener('abort', kill);
+    });
+  }
   const chunks: Buffer[] = [];
   let kept = 0;
   // Output past the cap is read and dropped, so the child never blocks on a
@@ -77,7 +94,7 @@ export function groupPrograms(run: RunProgram): ProgramGroup {
   const running = new Set<ProgramRun>();
   let stopped = false;
 
-  function signalAll(signal: NodeJS.Signals): Promise<void> {
+  function signalAll(signal: StopSignal): Promise<void> {
     const exits = [...running].map((program) => {
       program.kill(signal);
       return program.exit;

@@ -87,16 +87,22 @@ export interface ProgramOptions {
   env?: Record<string, string>;
 }
 
+// The signals the daemon sends: SIGINT at its stop (which also closes a
+// notification), SIGTERM at a timeout, SIGKILL for a program that ignores
+// either.
+export type StopSignal = 'SIGINT' | 'SIGTERM' | 'SIGKILL';
+
 export type ProgramExit =
   | { kind: 'exited'; code: number; stdout: string }
-  | { kind: 'signalled'; signal: NodeJS.Signals; stdout: string }
+  // `signal` is whichever signal ended the program, its name as Node gives it.
+  | { kind: 'signalled'; signal: string; stdout: string }
   // The program could not be started, e.g. ENOENT or EACCES.
   | { kind: 'failed'; message: string };
 
 export interface ProgramRun {
   // Never rejects.
   readonly exit: Promise<ProgramExit>;
-  kill(signal: NodeJS.Signals): void;
+  kill(signal: StopSignal): void;
 }
 
 export type RunProgram = (
