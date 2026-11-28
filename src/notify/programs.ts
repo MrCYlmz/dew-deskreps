@@ -1,34 +1,17 @@
 import { spawn } from 'node:child_process';
 
 import { MAX_CHILD_OUTPUT_BYTES } from '../config.js';
+import type { ProgramExit, ProgramRun, RunProgram } from '../domain/ports.js';
+
+export type {
+  ProgramExit,
+  ProgramOptions,
+  ProgramRun,
+  RunProgram,
+} from '../domain/ports.js';
 
 // The one place that starts external programs (SPEC §5, SR-8): an argument
 // array, never a shell.
-
-export interface ProgramOptions {
-  // Kills the program with SIGTERM once it has run this long.
-  timeoutMs?: number;
-  // Added to the environment the daemon passes on.
-  env?: Record<string, string>;
-}
-
-export type ProgramExit =
-  | { kind: 'exited'; code: number; stdout: string }
-  | { kind: 'signalled'; signal: NodeJS.Signals; stdout: string }
-  // The program could not be started, e.g. ENOENT or EACCES.
-  | { kind: 'failed'; message: string };
-
-export interface ProgramRun {
-  // Never rejects.
-  readonly exit: Promise<ProgramExit>;
-  kill(signal: NodeJS.Signals): void;
-}
-
-export type RunProgram = (
-  file: string,
-  args: readonly string[],
-  options?: ProgramOptions,
-) => ProgramRun;
 
 export const runProgram: RunProgram = (file, args, options = {}) => {
   const child = spawn(file, args, {

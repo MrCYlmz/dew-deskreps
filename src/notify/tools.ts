@@ -18,6 +18,9 @@ export interface Tools {
   // Undefined when missing or older than 0.8.
   notifySend: string | undefined;
   soundPlayer: SoundTool | undefined;
+  // Undefined when missing. Whether that is a warning depends on
+  // meetings.mic.enabled, so the startup raises pactl_missing.
+  pactl: string | undefined;
   warnings: ToolWarning[];
 }
 
@@ -58,7 +61,9 @@ export async function lookUpTools({
     );
   }
 
-  return { notifySend, soundPlayer, warnings };
+  const pactl = await find(dirs, 'pactl');
+
+  return { notifySend, soundPlayer, pactl, warnings };
 }
 
 // SPEC §5: pw-play when present, else paplay.
