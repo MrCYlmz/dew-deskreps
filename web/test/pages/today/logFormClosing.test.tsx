@@ -1,7 +1,10 @@
-import { cleanup, screen, waitFor, within } from '@testing-library/preact';
+import { act, cleanup, screen, waitFor, within } from '@testing-library/preact';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PostEntriesResponse } from '../../../../src/api/contract';
+import type {
+  PostEntriesResponse,
+  RemindersResponse,
+} from '../../../../src/api/contract';
 import {
   daemonError,
   daemonUnreachable,
@@ -187,6 +190,58 @@ describe('Closed from elsewhere (AC 7, FR-9, A39)', () => {
 
     expect(logForm(forOpenReminder)).toBeInTheDocument();
     expect(logStatusLines(ANY_LOG_STATUS)).toEqual([]);
+  });
+
+  it('keeps the form open when the state lands before the missed-list refetch that lists its reminder as missed', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ state: pending });
+    await renderToday(daemon);
+    await user.click(cardLogOther());
+    const refetch = deferred<RemindersResponse>();
+    daemon.api.getMissedReminders.mockReturnValueOnce(refetch.promise);
+    const missedNow = {
+      ...openAt1000,
+      status: 'missed' as const,
+      missedAt: isoFromLocalTime(10, 15),
+    };
+
+    await daemon.sendChanged('reminders');
+    await daemon.sendState(noneOpen);
+
+    expect(logForm(forOpenReminder)).toBeInTheDocument();
+    expect(logStatusLines(ANY_LOG_STATUS)).toEqual([]);
+
+    daemon.missed = [missedNow];
+    await act(async () => {
+      refetch.resolve({ reminders: [missedNow], total: 1 });
+      await refetch.promise;
+    });
+
+    expect(logForm(forOpenReminder)).toBeInTheDocument();
+    expect(logStatusLines(ANY_LOG_STATUS)).toEqual([]);
+  });
+
+  it('closes the form with the notice once the missed-list refetch that the state waited for does not list its reminder', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ state: pending });
+    await renderToday(daemon);
+    await user.click(cardLogOther());
+    const refetch = deferred<RemindersResponse>();
+    daemon.api.getMissedReminders.mockReturnValueOnce(refetch.promise);
+
+    await daemon.sendChanged('reminders');
+    await daemon.sendState(noneOpen);
+    expect(logForm(forOpenReminder)).toBeInTheDocument();
+
+    await act(async () => {
+      refetch.resolve({ reminders: [], total: 0 });
+      await refetch.promise;
+    });
+
+    await waitFor(() => {
+      expect(openLogForms()).toEqual([]);
+    });
+    expect(logStatusLine(closedFor1000)).toBeInTheDocument();
   });
 
   it('keeps a manual form open whatever happens to the reminders', async () => {
