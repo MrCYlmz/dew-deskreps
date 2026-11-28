@@ -33,7 +33,7 @@ The unit `assets/systemd/deskreps.service` runs the built daemon when you log in
 
 ### Install
 
-From the repo root, build the app, then fill in the unit and install it. The `sed` command replaces `@NODE@` with the absolute path of your `node` and `@APP_DIR@` with this folder, so neither path may contain spaces or `%`. Run it again if you move the folder or switch Node versions (with nvm, the path to `node` changes).
+From the repo root, build the app, then fill in the unit and install it. The `sed` command replaces `@NODE@` with the absolute path of your `node` and `@APP_DIR@` with this folder. Both paths may contain only letters, digits, `/`, `.`, `_` and `-`: any other character, such as a space, `%`, `$`, `\`, a quote, `&` or `|`, breaks the `sed` command or the filled-in unit. Run it again if you move the folder or switch Node versions (with nvm, the path to `node` changes).
 
 ```sh
 npm install
