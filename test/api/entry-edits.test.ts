@@ -531,6 +531,29 @@ describe('a PATCH that changes nothing (AC 4, as in GH-6)', () => {
 
     expect(await stream.eventsSoFar()).toEqual([]);
   });
+
+  // The data file allows an `at` without milliseconds (§3.3, A33); the same
+  // instant is no change, whatever form either side writes it in.
+  test.each([
+    ['the stored form', '2026-11-19T07:30:00Z'],
+    ['normal form', '2026-11-19T07:30:00.000Z'],
+  ])(
+    'the same at in %s, on an entry stored without milliseconds, writes nothing and sends no event',
+    async (_name, at) => {
+      const storedWithoutFraction = entry(pushUps.id, {
+        at: '2026-11-19T07:30:00Z',
+      });
+      const app = await open([storedWithoutFraction]);
+      const stream = await tab(app);
+      const before = await app.storedText();
+
+      const body = await patched(app, storedWithoutFraction.id, { at });
+
+      expect(instant(body.at)).toBe(Date.parse('2026-11-19T07:30:00.000Z'));
+      expect(await app.storedText()).toBe(before);
+      expect(await stream.eventsSoFar()).toEqual([]);
+    },
+  );
 });
 
 describe('DELETE /api/entries/:id (AC 2, FR-21)', () => {
