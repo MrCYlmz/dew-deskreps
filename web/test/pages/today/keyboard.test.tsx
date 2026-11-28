@@ -46,7 +46,10 @@ describe('Today view by keyboard (AC 20)', () => {
     const user = userEvent.setup();
     await renderToday(pendingWithMissed());
 
+    // GH-6: the views navigation comes first on every view (UI draft §2).
     const expected = [
+      screen.getByRole('link', { name: 'Today' }),
+      screen.getByRole('link', { name: 'Exercises' }),
       button('Done'),
       button('Snooze 10 min'),
       button('Skip'),
@@ -77,6 +80,9 @@ describe('Today view by keyboard (AC 20)', () => {
       }),
     );
 
+    // After the two navigation links (GH-6 UI draft §2).
+    await user.tab();
+    await user.tab();
     await user.tab();
 
     expect(button('Resume')).toHaveFocus();

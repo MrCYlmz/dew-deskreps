@@ -5,6 +5,8 @@ import type {
   Config,
   ErrorCode,
   Exercise,
+  PatchExerciseRequest,
+  PostExerciseRequest,
   Reminder,
   StateResponse,
 } from '../../../src/api/contract';
@@ -14,6 +16,7 @@ import {
   type EventHandlers,
 } from '../../src/api/client';
 import {
+  NEW_EXERCISE_ID,
   configWith,
   isoFromLocalTime,
   plank,
@@ -30,7 +33,8 @@ export type FakeApiClient = {
 // fields, the writes answer as the daemon would on success, and the test
 // pushes events through the handlers the view subscribed with. A write first
 // applies the change set with `changeOnWrite`, so a refetch after it reads the
-// daemon's new data.
+// daemon's new data; an exercise write also stores the exercise it answers
+// with, as the daemon does.
 export interface FakeDaemon {
   api: FakeApiClient;
   state: StateResponse;
@@ -62,7 +66,7 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
 
   function subscribedHandlers(): EventHandlers {
     if (!handlers) {
-      throw new Error('the Today view has not subscribed to /api/events');
+      throw new Error('the app has not subscribed to /api/events');
     }
     return handlers;
   }
@@ -113,6 +117,28 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
           }),
         }),
       ),
+      addExercise: vi.fn((request: PostExerciseRequest) => {
+        const added = addedExercise(request);
+        daemon.exercises = [...daemon.exercises, added];
+        return write(added);
+      }),
+      updateExercise: vi.fn(
+        (exerciseId: string, changes: PatchExerciseRequest) => {
+          const stored = daemon.exercises.find(
+            (exercise) => exercise.id === exerciseId,
+          );
+          if (!stored) {
+            return Promise.reject(
+              daemonError('not_found', 'The exercise does not exist'),
+            );
+          }
+          const updated = updatedExercise(stored, changes);
+          daemon.exercises = daemon.exercises.map((exercise) =>
+            exercise.id === exerciseId ? updated : exercise,
+          );
+          return write(updated);
+        },
+      ),
       pause: vi.fn(() => write({ pause: { until: isoFromLocalTime(12, 30) } })),
       resume: vi.fn(() => write(undefined)),
       subscribe: vi.fn((subscriber: EventHandlers) => {
@@ -148,6 +174,58 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
     },
   };
   return daemon;
+}
+
+// As POST /api/exercises stores it (AC 1).
+function addedExercise(request: PostExerciseRequest): Exercise {
+  const { maxTarget, dailyGoal, favorite, disabled } = request;
+  return {
+    id: NEW_EXERCISE_ID,
+    name: request.name,
+    unit: request.unit,
+    category: request.category,
+    defaultTarget: request.defaultTarget,
+    ...(maxTarget === undefined ? {} : { maxTarget }),
+    ...(dailyGoal === undefined ? {} : { dailyGoal }),
+    favorite: favorite ?? false,
+    disabled: disabled ?? false,
+    active: true,
+    createdAt: isoFromLocalTime(10, 5),
+    hasEntries: false,
+  };
+}
+
+// As PATCH /api/exercises/:id stores it: null clears maxTarget or dailyGoal
+// (AC 2).
+function updatedExercise(
+  stored: Exercise,
+  changes: PatchExerciseRequest,
+): Exercise {
+  const {
+    maxTarget: storedMaxTarget,
+    dailyGoal: storedDailyGoal,
+    ...storedFields
+  } = stored;
+  const maxTarget =
+    changes.maxTarget === undefined
+      ? storedMaxTarget
+      : (changes.maxTarget ?? undefined);
+  const dailyGoal =
+    changes.dailyGoal === undefined
+      ? storedDailyGoal
+      : (changes.dailyGoal ?? undefined);
+  return {
+    ...storedFields,
+    name: changes.name ?? stored.name,
+    unit: changes.unit ?? stored.unit,
+    category: changes.category ?? stored.category,
+    defaultTarget: changes.defaultTarget ?? stored.defaultTarget,
+    favorite: changes.favorite ?? stored.favorite,
+    disabled: changes.disabled ?? stored.disabled,
+    active: changes.active ?? stored.active,
+    ...(maxTarget === undefined ? {} : { maxTarget }),
+    ...(dailyGoal === undefined ? {} : { dailyGoal }),
+  };
 }
 
 export function daemonError(code: ErrorCode, message: string): ApiError {
