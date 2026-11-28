@@ -833,6 +833,77 @@ describe('unique names (AC 3, A1)', () => {
     expect(await listed(app)).toHaveLength(2);
   });
 
+  describe('names that already clash in a hand-edited file (AC 3, amended 2026-11-28)', () => {
+    const clash = exercise({ name: 'push-ups' });
+    const dips = exercise({ name: 'Dips' });
+
+    async function withClash(): Promise<TestApp> {
+      return open({
+        data: dataFile({ exercises: [pushUps, clash, dips] }),
+      });
+    }
+
+    test('a PATCH sending the exercise’s own name with another change is allowed', async () => {
+      const app = await withClash();
+
+      const answer = await patched(app, clash.id, {
+        name: 'push-ups',
+        defaultTarget: 20,
+      });
+
+      expect(answer).toEqual({
+        ...clash,
+        defaultTarget: 20,
+        hasEntries: false,
+      });
+      expect(await storedExercise(app, clash.id)).toEqual({
+        ...clash,
+        defaultTarget: 20,
+      });
+    });
+
+    test('a PATCH sending its own name in another case and form is allowed', async () => {
+      const app = await withClash();
+
+      const answer = await patched(app, pushUps.id, {
+        name: ' PUSH-UPS ',
+        category: 'core',
+      });
+
+      expect(answer).toMatchObject({ name: 'PUSH-UPS', category: 'core' });
+    });
+
+    test('a PATCH without a name on a clashing exercise is allowed', async () => {
+      const app = await withClash();
+
+      const answer = await patched(app, clash.id, { disabled: true });
+
+      expect(answer.disabled).toBe(true);
+    });
+
+    test('renaming a clashing exercise onto another exercise’s name answers 409', async () => {
+      const app = await withClash();
+
+      await expectError(
+        await patchExercise(app, clash.id, { name: 'DIPS' }),
+        409,
+        'exercise_name_taken',
+      );
+      expect(await storedExercise(app, clash.id)).toEqual(clash);
+    });
+
+    test('renaming another exercise onto the clashing name answers 409', async () => {
+      const app = await withClash();
+
+      await expectError(
+        await patchExercise(app, dips.id, { name: 'Push-ups' }),
+        409,
+        'exercise_name_taken',
+      );
+      expect(await storedExercise(app, dips.id)).toEqual(dips);
+    });
+  });
+
   test('of two POSTs with the same name at once, one is stored', async () => {
     const app = await open();
 
