@@ -3011,6 +3011,91 @@ describe('a nag or missed write that fails (GH-8 AC 9, SPEC §3.5)', () => {
       expect(app.sound.nagPlays).toBe(3);
     },
   );
+
+  // Amended AC 9 (review minor 2): a write that keeps failing is logged once,
+  // not on every tick, until a write succeeds again.
+  function linesAboutSince(app: TestApp, from: number, id: string): number {
+    return app.logger.lines
+      .slice(from)
+      .filter(({ message }) => message.includes(id)).length;
+  }
+
+  test.skipIf(process.getuid?.() === 0)(
+    'a nag write that keeps failing is logged once, not on every retry',
+    async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await app.makeReadOnly();
+      const linesBefore = app.logger.lines.length;
+
+      await tickMinutes(app, [NAG_MINUTES]);
+      expect(linesAboutSince(app, linesBefore, fired.id)).toBe(1);
+      await tickMinutes(app, [5.25, 5.5, 5.75, 10, 15]);
+
+      expect(linesAboutSince(app, linesBefore, fired.id)).toBe(1);
+      expect((await storedReminder(app, fired.id)).nagCount).toBe(0);
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    'a missed write that keeps failing is logged once, not on every retry',
+    async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await tickMinutes(app, [5, 10, 15]);
+      await app.makeReadOnly();
+      const linesBefore = app.logger.lines.length;
+
+      await tickMinutes(app, [20]);
+      expect(linesAboutSince(app, linesBefore, fired.id)).toBe(1);
+      await tickMinutes(app, [20.25, 20.5, 25, 40]);
+
+      expect(linesAboutSince(app, linesBefore, fired.id)).toBe(1);
+      expect((await storedReminder(app, fired.id)).status).toBe('pending');
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    'after a nag write succeeds again, a new failure is logged again',
+    async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await app.makeReadOnly();
+      await tickMinutes(app, [NAG_MINUTES, 5.25]);
+      await app.makeWritable();
+      await tickMinutes(app, [5.5]);
+      expect((await storedReminder(app, fired.id)).nagCount).toBe(1);
+      await app.makeReadOnly();
+      const linesBefore = app.logger.lines.length;
+
+      await tickMinutes(app, [10.5]);
+      expect(linesAboutSince(app, linesBefore, fired.id)).toBe(1);
+      await tickMinutes(app, [10.75, 11]);
+
+      expect(linesAboutSince(app, linesBefore, fired.id)).toBe(1);
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    'after a nag write succeeds again, a failed missed write is logged again',
+    async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await tickMinutes(app, [5, 10]);
+      await app.makeReadOnly();
+      await tickMinutes(app, [15, 15.25]);
+      await app.makeWritable();
+      await tickMinutes(app, [15.5]);
+      expect((await storedReminder(app, fired.id)).nagCount).toBe(3);
+      await app.makeReadOnly();
+      const linesBefore = app.logger.lines.length;
+
+      await tickMinutes(app, [20.5]);
+
+      expect(linesAboutSince(app, linesBefore, fired.id)).toBe(1);
+      expect((await storedReminder(app, fired.id)).status).toBe('pending');
+    },
+  );
 });
 
 describe('log lines of nags and missed (GH-8 AC 10, SR-19)', () => {
