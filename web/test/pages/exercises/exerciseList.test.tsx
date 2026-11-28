@@ -340,6 +340,18 @@ describe('Exercises view refetches (AC 13)', () => {
     expect(alertTexts()).toEqual([]);
   });
 
+  // decisions.md, gap 1: the daemon sends changed: exercises when hasEntries
+  // changes (A53).
+  it('refetches nothing on changed: entries', async () => {
+    const daemon = fakeDaemon({ exercises: [pushUps] });
+    await renderExercises(daemon);
+
+    await daemon.sendChanged('entries');
+
+    expect(daemon.api.getExercises).toHaveBeenCalledOnce();
+    expect(button('Edit, Push-ups')).toBeInTheDocument();
+  });
+
   it('keeps the last good list and shows one alert when a refetch fails, until one succeeds', async () => {
     const daemon = fakeDaemon({ exercises: [pushUps] });
     await renderExercises(daemon);

@@ -727,6 +727,38 @@ describe('Errors the API answers (AC 10)', () => {
     expect(alertTexts()).toEqual([]);
   });
 
+  // decisions.md, gap 1: the error refetches the list, so the unit locks.
+  it('refetches the list after exercise_has_entries and locks the unit with the error at it, keeping what was typed', async () => {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({ exercises: [pushUps] });
+    daemon.api.updateExercise.mockRejectedValue(
+      daemonError(
+        'exercise_has_entries',
+        'The unit cannot change once the exercise has entries',
+      ),
+    );
+    await renderExercises(daemon);
+
+    const fields = await openEdit(user, 'Push-ups');
+    await user.selectOptions(fields.unit(), 'seconds');
+    await user.clear(fields.defaultTarget());
+    await user.type(fields.defaultTarget(), '20');
+    daemon.exercises = [exerciseWith({ hasEntries: true })];
+    await user.click(submitButton(editForm('Push-ups'), 'Save'));
+
+    const form = editForm('Push-ups');
+    const lockedUnit = await within(form).findByRole('textbox', {
+      name: 'Unit (locked)',
+    });
+    expect(daemon.api.getExercises).toHaveBeenCalledTimes(2);
+    expect(lockedUnit).toHaveValue('reps');
+    expect(lockedUnit).toHaveAccessibleDescription(
+      `Locked because Push-ups has entries. ${hasEntriesError}`,
+    );
+    expect(formFields(form).defaultTarget()).toHaveValue(20);
+    expect(alertTexts()).toEqual([]);
+  });
+
   // decisions.md: the leading API field name is replaced by the field's
   // label; a full stop is added when the message has none (UI draft §3.4).
   it.each([

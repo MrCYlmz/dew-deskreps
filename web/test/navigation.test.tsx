@@ -9,7 +9,12 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ExercisesResponse } from '../../src/api/contract';
 import { App } from '../src/App';
-import { deferred, fakeDaemon } from './helpers/fakeApiClient';
+import {
+  answerUnreadable,
+  daemonUnreachable,
+  deferred,
+  fakeDaemon,
+} from './helpers/fakeApiClient';
 import { renderExercises, resetRoute, startAt } from './helpers/exercises';
 import { findAlertWithText } from './helpers/queries';
 import {
@@ -219,6 +224,33 @@ describe('Tab title and favicon on the Exercises view (UI draft open question 2)
     });
     expect(faviconHref()).toBe('/favicon-pending.svg');
   });
+
+  // decisions.md, gap 2.
+  it.each([
+    { failure: 'cannot be reached', error: daemonUnreachable() },
+    {
+      failure: 'answers with a body that breaks the contract',
+      error: answerUnreadable(),
+    },
+  ])(
+    'shows the list, the plain title and icon and no error when the state $failure',
+    async ({ error }) => {
+      const daemon = fakeDaemon({ state: pending, exercises: [pushUps] });
+      daemon.api.getState.mockRejectedValue(error);
+
+      await renderExercises(daemon);
+
+      expect(
+        await screen.findByRole('button', { name: 'Edit, Push-ups' }),
+      ).toBeInTheDocument();
+      await waitFor(() => {
+        expect(daemon.api.getState).toHaveBeenCalled();
+      });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(document.title).toBe('DeskReps');
+      expect(faviconHref()).toBe('/favicon.svg');
+    },
+  );
 
   it('goes back to the plain title and icon when the reminder closes', async () => {
     const daemon = fakeDaemon({ state: pending });
