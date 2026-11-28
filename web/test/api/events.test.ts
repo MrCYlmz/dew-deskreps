@@ -9,6 +9,7 @@ function handlers() {
     onChanged: vi.fn<EventHandlers['onChanged']>(),
     onClosed: vi.fn<EventHandlers['onClosed']>(),
     onReconnected: vi.fn<EventHandlers['onReconnected']>(),
+    onOpenLogForm: vi.fn<EventHandlers['onOpenLogForm']>(),
   };
 }
 
@@ -93,7 +94,7 @@ describe('createApiClient().subscribe', () => {
     expect(subscriber.onChanged).not.toHaveBeenCalled();
   });
 
-  it('ignores openLogForm events', () => {
+  it('hands an openLogForm event to onOpenLogForm with its reminder id (GH-23 AC 1)', () => {
     const subscriber = handlers();
     createApiClient().subscribe(subscriber);
     const stream = theStream();
@@ -101,9 +102,29 @@ describe('createApiClient().subscribe', () => {
 
     stream.emitJson('openLogForm', { reminderId: OPEN_REMINDER_ID });
 
+    expect(subscriber.onOpenLogForm).toHaveBeenCalledOnce();
+    expect(subscriber.onOpenLogForm).toHaveBeenCalledWith(OPEN_REMINDER_ID);
     expect(subscriber.onState).not.toHaveBeenCalled();
     expect(subscriber.onChanged).not.toHaveBeenCalled();
-    expect(subscriber.onClosed).not.toHaveBeenCalled();
+  });
+
+  it('drops an openLogForm event that breaks the contract', () => {
+    const subscriber = handlers();
+    createApiClient().subscribe(subscriber);
+    const stream = theStream();
+    stream.open();
+
+    stream.emitJson('openLogForm', { reminderId: 'not-a-uuid' });
+    stream.emitJson('openLogForm', {});
+    stream.emitJson('openLogForm', {
+      reminderId: OPEN_REMINDER_ID,
+      focus: true,
+    });
+    stream.emit('openLogForm', OPEN_REMINDER_ID);
+    stream.emitJson('openLogForm', { reminderId: OPEN_REMINDER_ID });
+
+    expect(subscriber.onOpenLogForm).toHaveBeenCalledOnce();
+    expect(subscriber.onOpenLogForm).toHaveBeenCalledWith(OPEN_REMINDER_ID);
   });
 
   it('reports the stream as closed when EventSource gives up', () => {
