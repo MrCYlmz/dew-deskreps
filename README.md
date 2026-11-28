@@ -7,8 +7,10 @@ A small local app for Linux that reminds you to do short workouts while you work
 Needs Node.js 24.
 
 ```sh
-npm install
+npm ci
 ```
+
+To add or update a dependency, run `npm install <pkg>`; `.npmrc` makes npm refuse any version published less than 3 days ago.
 
 ## Run in dev
 
