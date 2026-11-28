@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { hasEntries, nameTaken } from '../domain/exercises.js';
+import { nameTaken, sameName } from '../domain/exercises.js';
 import {
   MAX_EXERCISES,
   type Category,
@@ -67,7 +67,7 @@ export function createExerciseService(
   return {
     add: (request) =>
       reminders.changeData('exercises', (data, now) => {
-        // SPEC §7 order: a taken name before the limit.
+        // A taken name before the limit (decisions 2026-11-28).
         refuseTakenName(data, request.name);
         if (data.exercises.length >= MAX_EXERCISES) {
           throw new RequestRefused(
@@ -113,10 +113,16 @@ export function createExerciseService(
             'The exercise is archived',
           );
         }
-        if (changes.name !== undefined) {
+        // Its own name is not checked against the others, so an exercise
+        // that already clashes in a hand-edited file stays editable.
+        if (
+          changes.name !== undefined &&
+          !sameName(changes.name, stored.name)
+        ) {
           refuseTakenName(data, changes.name, id);
         }
-        const logged = hasEntries(data.entries, id);
+        // A53: an exercise has entries once any entry names it.
+        const logged = data.entries.some(({ exerciseId }) => exerciseId === id);
         if (
           changes.unit !== undefined &&
           changes.unit !== stored.unit &&
