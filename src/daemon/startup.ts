@@ -203,17 +203,13 @@ async function run(
     });
     const notifier = createNotifier({
       notifySend: tools.notifySend,
+      xdgOpen: tools.xdgOpen,
       run: programs.run,
       logger,
       port: daemon.port,
     });
     const startedAt = clock.now();
-    const events = createEventHub({
-      clock,
-      onNoTabAfterGrace: () => {
-        notifier.showNoTabHint();
-      },
-    });
+    const events = createEventHub({ clock });
     const sound = createSoundPlayer({
       player: tools.soundPlayer,
       run: programs.run,

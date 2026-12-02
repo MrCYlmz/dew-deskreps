@@ -32,8 +32,11 @@ export interface LiveUpdates {
   hasClients(): boolean;
   // The notification body was clicked (FR-9).
   openLogForm(reminderId: string): void;
-  // Sets no_tab_connected, for a body click with no tab connected (A31).
-  warnNoTab(): void;
+  // The body was clicked with no tab connected (FR-9, A58): the first client
+  // that connects within the handoff window, while `stillWanted` holds, gets
+  // openLogForm for the reminder. Replaces an earlier handoff. The returned
+  // function drops this handoff unless a later one replaced it.
+  handOffLogForm(reminderId: string, stillWanted: () => boolean): () => void;
   // The GET /api/state body changed: every client gets it again.
   stateChanged(): void;
   // Stored data of that kind changed: every client refetches it.
@@ -67,8 +70,10 @@ export interface OpenNotification {
 // Desktop notifications (SPEC §5).
 export interface Notifier {
   showReminder(notice: ReminderNotice): OpenNotification;
-  // The no-tab hint of FR-9.
-  showNoTabHint(): void;
+  // Opens the web UI in the browser, for a body click with no tab connected
+  // (FR-9, SPEC §5). True once xdg-open exited with 0; false when it is
+  // missing or failed, which is logged (A59). Never rejects.
+  openBrowser(): Promise<boolean>;
 }
 
 export interface SoundPlayer {
