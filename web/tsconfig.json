@@ -1,13 +1,12 @@
 {
-  "extends": "./tsconfig.base.json",
+  "extends": "../tsconfig.base.json",
   "compilerOptions": {
     "lib": ["es2024", "dom", "dom.iterable"],
     "module": "esnext",
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
     "jsxImportSource": "preact",
-    "types": ["vite/client", "@testing-library/jest-dom/vitest"]
+    "types": ["node", "vite/client", "@testing-library/jest-dom/vitest"]
   },
-  "include": ["web", "src/api/contract.ts"],
-  "exclude": ["web/dist"]
+  "include": ["src", "test", "../src/api/contract.ts"]
 }
