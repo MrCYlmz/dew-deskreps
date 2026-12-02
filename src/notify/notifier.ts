@@ -107,13 +107,21 @@ export function createNotifier({
         timeoutMs: CHILD_TIMEOUT_MS,
       }).exit;
       if (exit.kind === 'exited' && exit.code === 0) return true;
-      // SIGINT comes only from the daemon's stop, which is no failure.
-      if (exit.kind !== 'signalled' || exit.signal !== 'SIGINT') {
+      if (!endedByStop(exit)) {
         logger.warn(`xdg-open failed: ${describeExit(exit)}`);
       }
       return false;
     },
   };
+}
+
+// The daemon's stop sends SIGINT, then SIGKILL to a program that ignored it
+// (SPEC §5 lifecycle); the timeout sends SIGTERM, which is a failure (A59).
+function endedByStop(exit: ProgramExit): boolean {
+  return (
+    exit.kind === 'signalled' &&
+    (exit.signal === 'SIGINT' || exit.signal === 'SIGKILL')
+  );
 }
 
 // SIGINT comes only from close() or the daemon's stop (SPEC §5), so a
