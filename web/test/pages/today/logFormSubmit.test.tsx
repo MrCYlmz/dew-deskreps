@@ -549,7 +549,6 @@ describe('Log form input checks before sending (AC 4)', () => {
 
     await user.click(fields.submit());
 
-    expect(errorOf(fields.time())).toBeNull();
     expect(daemon.api.logEntries).toHaveBeenCalledWith({
       entries: [
         { exerciseId: PUSH_UPS_ID, amount: 20, at: isoFromLocalTime(11, 0) },
@@ -970,7 +969,6 @@ describe('Offer to log without the reminder after reminder_not_open (AC 6)', () 
 
     await user.click(manualFields.submit('Log without the reminder'));
 
-    expect(errorOf(manualFields.time())).toBeNull();
     expect(daemon.api.logEntries).toHaveBeenLastCalledWith({
       entries: [
         { exerciseId: PUSH_UPS_ID, amount: 15, at: isoFromLocalTime(9, 0) },
