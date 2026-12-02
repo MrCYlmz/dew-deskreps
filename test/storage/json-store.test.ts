@@ -47,8 +47,6 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 type StoredData = ReturnType<Repository['data']>;
 
 const now = new Date('2026-11-20T09:15:30.000Z');
-// `<ts>` of `now` in file names: UTC as YYYYMMDDTHHMMSSZ (SPEC §2).
-const nowStamp = '20261120T091530Z';
 
 let tempDir: string;
 let dataDir: string;
@@ -74,9 +72,14 @@ function open(): Promise<Repository> {
   return openJsonStore({ dataDir, clock });
 }
 
-// A current daily backup keeps the rotation out of tests about other writes.
+// SPEC §3.5: the restore command a refusal names.
+function restoreCommand(): string {
+  return `cp ${dataDir}/data.json.bak ${dataDir}/data.json`;
+}
+
+// A current daily backup keeps the backup out of tests about other writes.
 async function writeCurrentBackup(): Promise<void> {
-  const backup = join(dataDir, 'data.json.bak.1');
+  const backup = join(dataDir, 'data.json.bak');
   await writeFile(backup, 'yesterday', { mode: 0o600 });
   await utimes(backup, clock.now(), clock.now());
 }
@@ -222,53 +225,38 @@ describe('loading (AC 6–9)', () => {
     expect(repository.data().exercises).toHaveLength(5);
   });
 
-  // GH-27 AC 12: the before-import backup is retired (SPEC A13, §3.5).
-  test('a retired before-import file alone is no backup: the first run still seeds', async () => {
-    await writeFile(
-      join(dataDir, 'data.json.before-import-20261101T080000Z'),
-      'kept',
-      { mode: 0o600 },
-    );
-
-    const repository = await open();
-
-    expect(repository.data().exercises).toHaveLength(5);
-  });
-
+  // GH-51 AC 7: files of earlier versions play no part in the first-run rule.
   test.each([
     'data.json.bak.1',
-    'data.json.bak.4',
+    'data.json.bak.7',
+    'data.json.before-import-20261101T080000Z',
     'data.json.before-migration-20261101T080000Z',
     'data.json.invalid-20261101T080000Z',
   ])(
-    'a missing data file while %s exists refuses with the restore line and never seeds',
-    async (leftover) => {
-      await writeFile(join(dataDir, leftover), 'kept', { mode: 0o600 });
+    'a file %s from an earlier version alone is no backup: the first run seeds and leaves it as it is',
+    async (oldFile) => {
+      await writeFile(join(dataDir, oldFile), 'kept', { mode: 0o600 });
 
-      const error = await refusal(open());
+      const repository = await open();
 
-      expect(error.message).toBe(
-        `data.json is missing but backups exist in ${dataDir}; restore one with cp ${dataDir}/data.json.bak.1 ${dataDir}/data.json`,
-      );
-      expect((await readdir(dataDir)).sort()).toEqual([leftover]);
-      expect(await readFile(join(dataDir, leftover), 'utf8')).toBe('kept');
+      expect(repository.data().exercises).toHaveLength(5);
+      expect(await readFile(join(dataDir, oldFile), 'utf8')).toBe('kept');
     },
   );
 
-  test('an unparsable data file is set aside as data.json.invalid-<ts> with mode 0600', async () => {
-    await writeFile(join(dataDir, 'data.json'), '{"schemaVersion": 1,', {
-      mode: 0o644,
-    });
+  test('a missing data file while data.json.bak exists refuses with the restore line and never seeds', async () => {
+    await writeFile(join(dataDir, 'data.json.bak'), 'kept', { mode: 0o600 });
 
-    await refusal(open());
+    const error = await refusal(open());
 
-    const setAside = join(dataDir, `data.json.invalid-${nowStamp}`);
-    expect(await readFile(setAside, 'utf8')).toBe('{"schemaVersion": 1,');
-    expect(await modeOf(setAside)).toBe(0o600);
-    expect(await readdir(dataDir)).not.toContain('data.json');
+    expect(error.message).toBe(
+      `data.json is missing but a backup exists in ${dataDir}; restore it with ${restoreCommand()}`,
+    );
+    expect(await readdir(dataDir)).toEqual(['data.json.bak']);
+    expect(await readFile(join(dataDir, 'data.json.bak'), 'utf8')).toBe('kept');
   });
 
-  test('refusing an unparsable file names the set-aside file and the restore command in one line', async () => {
+  test('an unparsable data file refuses in one line naming the file and the restore command, never its content', async () => {
     await writeFile(join(dataDir, 'data.json'), '{"note": "SECRET-NOTE"', {
       mode: 0o600,
     });
@@ -276,14 +264,22 @@ describe('loading (AC 6–9)', () => {
     const error = await refusal(open());
 
     expect(error.message).not.toContain('\n');
-    expect(error.message).toContain(`data.json.invalid-${nowStamp}`);
-    expect(error.message).toContain(
-      `cp ${dataDir}/data.json.bak.1 ${dataDir}/data.json`,
-    );
+    expect(error.message).toMatch(/^data\.json /);
+    expect(error.message).toContain(restoreCommand());
     expect(error.message).not.toContain('SECRET-NOTE');
   });
 
-  test('a data file failing the schema is set aside, and the refusal names the first failing field by path, never its value', async () => {
+  test('an unparsable data file is left untouched: not renamed, not deleted, nothing set aside', async () => {
+    const contents = '{"schemaVersion": 1,';
+    await writeFile(join(dataDir, 'data.json'), contents, { mode: 0o600 });
+
+    await refusal(open());
+
+    expect(await readdir(dataDir)).toEqual(['data.json']);
+    expect(await readFile(join(dataDir, 'data.json'), 'utf8')).toBe(contents);
+  });
+
+  test('a data file failing the schema refuses naming the first failing field by path, never its value, and the restore command', async () => {
     const pushUps = exercise();
     await writeDataFile(dataDir, {
       ...dataFile({ exercises: [pushUps] }),
@@ -293,95 +289,73 @@ describe('loading (AC 6–9)', () => {
     const error = await refusal(open());
 
     expect(error.message).not.toContain('\n');
-    expect(error.message).toContain(`data.json.invalid-${nowStamp}`);
+    expect(error.message).toMatch(/^data\.json /);
     expect(error.message).toContain('entries.0.note');
-    expect(error.message).toContain(
-      `cp ${dataDir}/data.json.bak.1 ${dataDir}/data.json`,
-    );
+    expect(error.message).toContain(restoreCommand());
     expect(error.message).not.toContain('SECRET-NOTE');
-    expect(await readdir(dataDir)).toContain(`data.json.invalid-${nowStamp}`);
-    expect(await readdir(dataDir)).not.toContain('data.json');
   });
 
-  test('a data file without schemaVersion is invalid and set aside', async () => {
+  test('a data file failing the schema is left untouched', async () => {
+    const pushUps = exercise();
+    await writeDataFile(dataDir, {
+      ...dataFile({ exercises: [pushUps] }),
+      entries: [{ ...entry(pushUps.id), amount: -1 }],
+    });
+    const before = await readFile(join(dataDir, 'data.json'), 'utf8');
+
+    await refusal(open());
+
+    expect(await readdir(dataDir)).toEqual(['data.json']);
+    expect(await readFile(join(dataDir, 'data.json'), 'utf8')).toBe(before);
+  });
+
+  test('an invalid data file next to a backup and old files changes none of them', async () => {
+    const files: Record<string, string> = {
+      'data.json': 'not json',
+      'data.json.bak': 'backup',
+      'data.json.invalid-20261101T000000Z': 'old 1',
+      'data.json.invalid-20261102T000000Z': 'old 2',
+      'data.json.invalid-20261103T000000Z': 'old 3',
+      'data.json.invalid-20261104T000000Z': 'old 4',
+      'data.json.invalid-20261105T000000Z': 'old 5',
+      'data.json.bak.1': 'old backup',
+    };
+    for (const [name, contents] of Object.entries(files)) {
+      await writeFile(join(dataDir, name), contents, { mode: 0o600 });
+    }
+
+    await refusal(open());
+
+    const left: Record<string, string> = {};
+    for (const name of await readdir(dataDir)) {
+      left[name] = await readFile(join(dataDir, name), 'utf8');
+    }
+    expect(left).toEqual(files);
+  });
+
+  test('a data file without schemaVersion is invalid, named by the field, and left untouched', async () => {
     await writeDataFile(dataDir, { exercises: [], entries: [], reminders: [] });
+    const before = await readFile(join(dataDir, 'data.json'), 'utf8');
 
     const error = await refusal(open());
 
     expect(error.message).toContain('schemaVersion');
-    expect(await readdir(dataDir)).toContain(`data.json.invalid-${nowStamp}`);
+    expect(error.message).toContain(restoreCommand());
+    expect(await readdir(dataDir)).toEqual(['data.json']);
+    expect(await readFile(join(dataDir, 'data.json'), 'utf8')).toBe(before);
   });
 
-  test('only the 5 newest set-aside files are kept; backups are never deleted', async () => {
-    const older = [
-      'data.json.invalid-20261101T000000Z',
-      'data.json.invalid-20261102T000000Z',
-      'data.json.invalid-20261103T000000Z',
-      'data.json.invalid-20261104T000000Z',
-      'data.json.invalid-20261105T000000Z',
-    ];
-    const backups = [
-      'data.json.bak.1',
-      'data.json.before-migration-20250101T000000Z',
-    ];
-    for (const name of [...older, ...backups]) {
-      await writeFile(join(dataDir, name), name, { mode: 0o600 });
-    }
-    await writeFile(join(dataDir, 'data.json'), 'not json', { mode: 0o600 });
+  // GH-51 AC 5: no migrations while schema 1 is the only version.
+  test('an older schemaVersion is not migrated: it is invalid, named by the field, and left untouched', async () => {
+    const older = JSON.stringify({ ...dataFile(), schemaVersion: 0 });
+    await writeFile(join(dataDir, 'data.json'), older, { mode: 0o600 });
 
-    await refusal(open());
+    const error = await refusal(open());
 
-    expect((await readdir(dataDir)).sort()).toEqual(
-      [
-        ...backups,
-        'data.json.invalid-20261102T000000Z',
-        'data.json.invalid-20261103T000000Z',
-        'data.json.invalid-20261104T000000Z',
-        'data.json.invalid-20261105T000000Z',
-        `data.json.invalid-${nowStamp}`,
-      ].sort(),
-    );
-  });
-
-  test('after the clock was set back, the file just set aside is kept although older set-aside files carry later stamps', async () => {
-    const later = [
-      'data.json.invalid-20271101T000000Z',
-      'data.json.invalid-20271102T000000Z',
-      'data.json.invalid-20271103T000000Z',
-      'data.json.invalid-20271104T000000Z',
-      'data.json.invalid-20271105T000000Z',
-    ];
-    for (const name of later) {
-      await writeFile(join(dataDir, name), name, { mode: 0o600 });
-    }
-    await writeFile(join(dataDir, 'data.json'), 'latest data', {
-      mode: 0o600,
-    });
-
-    await refusal(open());
-
-    const setAside = (await readdir(dataDir)).filter((name) =>
-      name.startsWith('data.json.invalid-'),
-    );
-    expect(setAside).toHaveLength(5);
-    expect(
-      await readFile(join(dataDir, `data.json.invalid-${nowStamp}`), 'utf8'),
-    ).toBe('latest data');
-  });
-
-  test('a set-aside in the same second as an earlier one never overwrites it', async () => {
-    const earlier = join(dataDir, `data.json.invalid-${nowStamp}`);
-    await writeFile(earlier, 'earlier data', { mode: 0o600 });
-    await writeFile(join(dataDir, 'data.json'), 'later data', { mode: 0o600 });
-
-    await refusal(open());
-
-    expect(await readFile(earlier, 'utf8')).toBe('earlier data');
-    const kept: string[] = [];
-    for (const name of await readdir(dataDir)) {
-      kept.push(await readFile(join(dataDir, name), 'utf8'));
-    }
-    expect(kept).toContain('later data');
+    expect(error.message).toContain('schemaVersion');
+    expect(error.message).toContain(restoreCommand());
+    expect(await readdir(dataDir)).toEqual(['data.json']);
+    expect(await readFile(join(dataDir, 'data.json'), 'utf8')).toBe(older);
   });
 
   test('an unknown key with control characters is named escaped, in one line', async () => {
@@ -710,21 +684,20 @@ describe('file modes and ownership (AC 16)', () => {
     expect(await modeOf(dataDir)).toBe(0o700);
   });
 
-  test.each([
-    'data.json',
-    'data.json.bak.1',
-    'data.json.before-migration-20261101T080000Z',
-  ])('a looser mode on %s is tightened to 0600', async (name) => {
-    await writeDataFile(dataDir, dataFile({ exercises: [exercise()] }));
-    if (name !== 'data.json') {
-      await writeFile(join(dataDir, name), 'backup', { mode: 0o600 });
-    }
-    await chmod(join(dataDir, name), 0o644);
+  test.each(['data.json', 'data.json.bak'])(
+    'a looser mode on %s is tightened to 0600',
+    async (name) => {
+      await writeDataFile(dataDir, dataFile({ exercises: [exercise()] }));
+      if (name !== 'data.json') {
+        await writeFile(join(dataDir, name), 'backup', { mode: 0o600 });
+      }
+      await chmod(join(dataDir, name), 0o644);
 
-    await open();
+      await open();
 
-    expect(await modeOf(join(dataDir, name))).toBe(0o600);
-  });
+      expect(await modeOf(join(dataDir, name))).toBe(0o600);
+    },
+  );
 
   test('a data directory owned by another user refuses and nothing is written', async () => {
     const ownUid = process.getuid?.() ?? 0;
@@ -735,22 +708,19 @@ describe('file modes and ownership (AC 16)', () => {
     expect(await readdir(dataDir)).toEqual([]);
   });
 
-  test.each(['data.json.bak.3', 'data.json.before-migration-20261101T080000Z'])(
-    'a symlink named %s is not followed: its target keeps its mode',
-    async (name) => {
-      await writeDataFile(dataDir, dataFile({ exercises: [exercise()] }));
-      const target = join(tempDir, 'elsewhere.txt');
-      await writeFile(target, 'not the daemon', { mode: 0o644 });
-      await symlink(target, join(dataDir, name));
+  test('a symlink named data.json.bak is not followed: its target keeps its mode', async () => {
+    await writeDataFile(dataDir, dataFile({ exercises: [exercise()] }));
+    const target = join(tempDir, 'elsewhere.txt');
+    await writeFile(target, 'not the daemon', { mode: 0o644 });
+    await symlink(target, join(dataDir, 'data.json.bak'));
 
-      await open().catch(() => undefined);
+    await open().catch(() => undefined);
 
-      expect(await modeOf(target)).toBe(0o644);
-      expect(await readFile(target, 'utf8')).toBe('not the daemon');
-    },
-  );
+    expect(await modeOf(target)).toBe(0o644);
+    expect(await readFile(target, 'utf8')).toBe('not the daemon');
+  });
 
-  test.each(['data.json', 'data.json.bak.1'])(
+  test.each(['data.json', 'data.json.bak'])(
     '%s owned by another user refuses and data.json stays as it was',
     async (name) => {
       await writeDataFile(dataDir, dataFile({ exercises: [exercise()] }));

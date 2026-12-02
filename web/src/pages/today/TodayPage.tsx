@@ -1,25 +1,28 @@
-import { useEffect } from 'preact/hooks';
+import type { ComponentChildren } from 'preact';
 import { Alert } from '../../components/atoms/Alert';
 import { Announcer } from '../../components/atoms/Announcer';
 import { WarningList } from '../../components/molecules/WarningList';
 import { MissedReminders } from '../../components/organisms/MissedReminders';
 import { NextReminder } from '../../components/organisms/NextReminder';
 import { PauseControl } from '../../components/organisms/PauseControl';
+import { LogForm } from '../../components/organisms/LogForm';
+import { LogPlace } from '../../components/organisms/LogPlace';
 import { ReminderCard } from '../../components/organisms/ReminderCard';
 import { SessionSummary } from '../../components/organisms/SessionSummary';
 import { PageLayout } from '../../components/templates/PageLayout';
 import { TodayLayout } from '../../components/templates/TodayLayout';
 import { formatClockTime } from '../../logic/formatClockTime';
 import { formatDueTime } from '../../logic/formatDueTime';
+import { logFormHeading } from '../../logic/logForm';
 import { usableSuggestionText } from '../../logic/suggestion';
+import { tabSignalOf } from '../../logic/tabSignal';
+import { useTabSignal } from '../useTabSignal';
 import type { RefetchKind, TodayReady, TodayViewModel } from './useToday';
 
 interface TodayPageProps {
   viewModel: TodayViewModel;
+  nav: ComponentChildren;
 }
-
-const PLAIN_ICON = '/favicon.svg';
-const PENDING_ICON = '/favicon-pending.svg';
 
 const refetchSubjects: Record<RefetchKind, string> = {
   reminders: 'today’s missed reminders',
@@ -27,25 +30,19 @@ const refetchSubjects: Record<RefetchKind, string> = {
   config: 'the settings',
 };
 
-// A29, A38: the tab shows a pending reminder by its title and icon; the icon
-// only switches between the two static files (SR-23).
-function useTabSignal(pending: boolean): void {
-  useEffect(() => {
-    document.title = pending ? '(!) DeskReps' : 'DeskReps';
-    const icon =
-      document.head.querySelector<HTMLLinkElement>('link[rel="icon"]');
-    if (icon) icon.href = pending ? PENDING_ICON : PLAIN_ICON;
-  }, [pending]);
-}
-
-export function TodayPage({ viewModel }: TodayPageProps) {
+export function TodayPage({ viewModel, nav }: TodayPageProps) {
   useTabSignal(
-    viewModel.status === 'ready' &&
-      viewModel.state.openReminder?.status === 'pending',
+    tabSignalOf({
+      reminderPending:
+        viewModel.status === 'ready' &&
+        viewModel.state.openReminder?.status === 'pending',
+      logFormMarker: viewModel.status === 'ready' && viewModel.logFormMarker,
+    }),
   );
   return (
     <PageLayout
       title="DeskReps"
+      nav={nav}
       summary={
         viewModel.status === 'ready' && (
           <SessionSummary startedAt={viewModel.state.session.startedAt} />
@@ -65,7 +62,7 @@ export function TodayPage({ viewModel }: TodayPageProps) {
 }
 
 function TodayContent({ viewModel }: { viewModel: TodayReady }) {
-  const { state, exercises, config, missed } = viewModel;
+  const { state, exercises, config, missed, logForm } = viewModel;
   const now = new Date();
   const open = state.openReminder;
   const cardStatus =
@@ -124,6 +121,9 @@ function TodayContent({ viewModel }: { viewModel: TodayReady }) {
             onSkip={(request) => {
               viewModel.onSkip(open, request);
             }}
+            onLogOther={() => {
+              viewModel.onOpenLog(open);
+            }}
           />
         ) : (
           !state.pause && (
@@ -132,6 +132,35 @@ function TodayContent({ viewModel }: { viewModel: TodayReady }) {
             />
           )
         )
+      }
+      log={
+        <LogPlace
+          openKey={logForm?.focusRequest ?? null}
+          openedByButton={logForm?.openedBy === 'button'}
+          status={viewModel.logStatus}
+          focus={viewModel.logFocus}
+          onLog={() => {
+            viewModel.onOpenLog(null);
+          }}
+        >
+          {logForm && (
+            <LogForm
+              key={logForm.id}
+              heading={logFormHeading(logForm.reminder)}
+              submitLabel={
+                logForm.withoutReminder ? 'Log without the reminder' : 'Log'
+              }
+              exercises={exercises}
+              initialValues={logForm.initialValues}
+              rule={logForm.rule}
+              busy={logForm.busy}
+              failure={logForm.failure}
+              focusRequest={logForm.focusRequest}
+              onSubmit={viewModel.onLogSubmit}
+              onCancel={viewModel.onLogCancel}
+            />
+          )}
+        </LogPlace>
       }
       pause={
         <PauseControl
@@ -155,6 +184,9 @@ function TodayContent({ viewModel }: { viewModel: TodayReady }) {
             },
             onSkip: (request) => {
               viewModel.onSkipMissed(reminder, request);
+            },
+            onLogOther: () => {
+              viewModel.onOpenLog(reminder);
             },
           }))}
           skipReasons={config.skipReasons}

@@ -2,6 +2,7 @@ import { cleanup, screen, within } from '@testing-library/preact';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fakeDaemon, type FakeDaemon } from '../../helpers/fakeApiClient';
+import { manualLogButton } from '../../helpers/logForm';
 import {
   installFaviconLink,
   removeFaviconLinks,
@@ -46,10 +47,16 @@ describe('Today view by keyboard (AC 20)', () => {
     const user = userEvent.setup();
     await renderToday(pendingWithMissed());
 
+    // GH-6: the views navigation comes first on every view (UI draft §2);
+    // GH-23 adds Log other… and the log place (GH-23 UI draft §5).
     const expected = [
+      screen.getByRole('link', { name: 'Today' }),
+      screen.getByRole('link', { name: 'Exercises' }),
       button('Done'),
       button('Snooze 10 min'),
       button('Skip'),
+      button('Log other…'),
+      manualLogButton(),
       button('Pause 15 min'),
       button('Pause 30 min'),
       button('Pause 60 min'),
@@ -59,6 +66,7 @@ describe('Today view by keyboard (AC 20)', () => {
       button('Pause until time'),
       button('Done, 10:32 reminder'),
       button('Skip, 10:32 reminder'),
+      button('Log other…, 10:32 reminder'),
     ];
     for (const control of expected) {
       await user.tab();
@@ -77,6 +85,12 @@ describe('Today view by keyboard (AC 20)', () => {
       }),
     );
 
+    // After the two navigation links (GH-6 UI draft §2) and the log place's
+    // Log, which sits above the pause control also while paused (GH-23 UI
+    // draft §3.1).
+    await user.tab();
+    await user.tab();
+    await user.tab();
     await user.tab();
 
     expect(button('Resume')).toHaveFocus();

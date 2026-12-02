@@ -2,6 +2,7 @@ import { zValidator } from '@hono/zod-validator';
 import type { Hono } from 'hono';
 
 import type { Config } from '../config.js';
+import type { ExerciseService } from '../daemon/exercise-service.js';
 import type { ReminderService } from '../daemon/reminder-service.js';
 import type { Repository } from '../domain/ports.js';
 import {
@@ -9,8 +10,11 @@ import {
   DoneRequestSchema,
   EntryIdParamsSchema,
   EntriesQuerySchema,
+  ExerciseIdParamsSchema,
   PatchEntryRequestSchema,
+  PatchExerciseRequestSchema,
   PauseRequestSchema,
+  PostExerciseRequestSchema,
   PostEntriesRequestSchema,
   ReminderIdParamsSchema,
   RemindersQuerySchema,
@@ -22,8 +26,10 @@ import {
   type EntriesResponse,
   type ExercisesResponse,
   type PatchEntryResponse,
+  type PatchExerciseResponse,
   type PauseResponse,
   type PostEntriesResponse,
+  type PostExerciseResponse,
   type RemindersResponse,
   type SkipResponse,
   type SnoozeResponse,
@@ -40,6 +46,7 @@ import { plainMessages, rejectInvalid } from './validation.js';
 export interface RouteDeps {
   repository: Repository;
   reminders: ReminderService;
+  exercises: ExerciseService;
   events: EventHub;
   config: () => Config;
   state: () => StateResponse;
@@ -49,7 +56,7 @@ export interface RouteDeps {
 // the service checks (AC 21).
 export function registerRoutes(
   app: Hono,
-  { repository, reminders, events, config, state }: RouteDeps,
+  { repository, reminders, exercises, events, config, state }: RouteDeps,
 ): void {
   const reminderId = zValidator(
     'param',
@@ -87,6 +94,41 @@ export function registerRoutes(
     };
     return c.json(body);
   });
+
+  app.post(
+    '/api/exercises',
+    zValidator('json', PostExerciseRequestSchema, rejectInvalid, plainMessages),
+    async (c) => {
+      const added = await exercises.add(c.req.valid('json'));
+      const body: PostExerciseResponse = exerciseResponse(
+        added.exercise,
+        added.hasEntries,
+      );
+      return c.json(body, 201);
+    },
+  );
+
+  app.patch(
+    '/api/exercises/:id',
+    zValidator('param', ExerciseIdParamsSchema, rejectInvalid, plainMessages),
+    zValidator(
+      'json',
+      PatchExerciseRequestSchema,
+      rejectInvalid,
+      plainMessages,
+    ),
+    async (c) => {
+      const changed = await exercises.change(
+        c.req.valid('param').id,
+        c.req.valid('json'),
+      );
+      const body: PatchExerciseResponse = exerciseResponse(
+        changed.exercise,
+        changed.hasEntries,
+      );
+      return c.json(body);
+    },
+  );
 
   app.get(
     '/api/entries',

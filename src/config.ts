@@ -2,7 +2,8 @@ import { z } from 'zod';
 
 import { plainText } from './domain/types.js';
 
-// SPEC §3.2. Every default is a named constant here.
+// SPEC §3.2. There is no config file: these constants are the settings, and
+// a change is a rebuild and restart (GH-51).
 export const DEFAULT_INTERVAL_MINUTES = 60;
 export const DEFAULT_SNOOZE_MINUTES = 10;
 export const DEFAULT_NAG_REPEAT_MINUTES = 5;
@@ -29,8 +30,6 @@ export const NO_TAB_GRACE_MS = 60_000;
 export const SSE_HEARTBEAT_MS = 25_000;
 export const MAX_SSE_STREAMS = 8;
 export const WAKE_GAP_MS = 60_000;
-export const DAILY_BACKUPS = 7;
-export const SET_ASIDE_INVALID_FILES = 5;
 
 // SPEC §5 degraded operation (A18): short-lived external programs are killed
 // after this.
@@ -49,10 +48,6 @@ export const MAX_PAUSE_MINUTES = 1440;
 export const LOG_ROTATE_BYTES = 1024 * 1024;
 export const LOG_FILES = 3;
 export const STOP_WRITE_WAIT_MS = 5_000;
-
-// Dot paths of keys a later version removed or renamed: dropped on load so an
-// upgrade never refuses the start (A44).
-export const RETIRED_CONFIG_KEYS: readonly string[] = ['streakMinReminders'];
 
 function boundedInteger(min: number, max: number) {
   const range = `must be between ${String(min)} and ${String(max)}`;
@@ -79,7 +74,7 @@ export const MeetingConfigSchema = z.strictObject({
 });
 export type MeetingConfig = z.infer<typeof MeetingConfigSchema>;
 
-// The whole config, nothing filled in: what a save must provide (§7).
+// The whole config (§3.2); a test checks DEFAULT_CONFIG against it.
 export const ConfigSchema = z.strictObject({
   intervalMinutes: boundedInteger(5, 480),
   snoozeMinutes: boundedInteger(1, 120),
@@ -100,6 +95,7 @@ export const ConfigSchema = z.strictObject({
 });
 export type Config = z.infer<typeof ConfigSchema>;
 
+// The daemon's settings, built from the constants above.
 export const DEFAULT_CONFIG: Config = {
   intervalMinutes: DEFAULT_INTERVAL_MINUTES,
   snoozeMinutes: DEFAULT_SNOOZE_MINUTES,

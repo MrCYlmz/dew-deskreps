@@ -23,23 +23,11 @@ export class LoadRefusedError extends Error {
   }
 }
 
-// `saveConfig` rejects with it; the message names the first invalid field.
-export class ConfigInvalidError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ConfigInvalidError';
-  }
-}
-
 // For a log line (SR-19, A57): the project's own errors name paths and
 // fields, never values, so their message is kept; any other error may quote
 // its input and is named by its class only.
 export function describeForLog(error: unknown): string {
-  if (
-    error instanceof StorageError ||
-    error instanceof LoadRefusedError ||
-    error instanceof ConfigInvalidError
-  ) {
+  if (error instanceof StorageError || error instanceof LoadRefusedError) {
     return `${error.name}: ${error.message}`;
   }
   return error instanceof Error ? error.name : 'unknown error';

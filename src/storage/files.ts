@@ -105,8 +105,3 @@ async function syncDirectory(directory: string): Promise<void> {
     await handle.close();
   }
 }
-
-// `<ts>` in file names: UTC as YYYYMMDDTHHMMSSZ (SPEC §2).
-export function fileStamp(time: Date): string {
-  return `${time.toISOString().slice(0, 19).replaceAll(/[-:]/g, '')}Z`;
-}

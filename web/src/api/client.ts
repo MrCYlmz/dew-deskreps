@@ -5,7 +5,11 @@ import {
   DoneResponseSchema,
   ErrorBodySchema,
   ExercisesResponseSchema,
+  OpenLogFormEventSchema,
+  PatchExerciseResponseSchema,
   PauseResponseSchema,
+  PostEntriesResponseSchema,
+  PostExerciseResponseSchema,
   RemindersResponseSchema,
   SkipResponseSchema,
   SnoozeResponseSchema,
@@ -16,8 +20,14 @@ import {
   type DoneResponse,
   type ErrorCode,
   type ExercisesResponse,
+  type PatchExerciseRequest,
+  type PatchExerciseResponse,
   type PauseRequest,
   type PauseResponse,
+  type PostEntriesRequest,
+  type PostEntriesResponse,
+  type PostExerciseRequest,
+  type PostExerciseResponse,
   type RemindersResponse,
   type SkipRequest,
   type SkipResponse,
@@ -50,6 +60,9 @@ export interface EventHandlers {
   onClosed(): void;
   // The stream opened again after EventSource lost it and retried on its own.
   onReconnected(): void;
+  // A notification's body was clicked: every tab opens the log form for that
+  // reminder (FR-9).
+  onOpenLogForm(reminderId: string): void;
 }
 
 export interface ApiClient {
@@ -61,20 +74,33 @@ export interface ApiClient {
   done(reminderId: string): Promise<DoneResponse>;
   snooze(reminderId: string): Promise<SnoozeResponse>;
   skip(reminderId: string, request: SkipRequest): Promise<SkipResponse>;
+  addExercise(request: PostExerciseRequest): Promise<PostExerciseResponse>;
+  // Edit, disable or enable, and remove (`active: false`) alike.
+  updateExercise(
+    exerciseId: string,
+    request: PatchExerciseRequest,
+  ): Promise<PatchExerciseResponse>;
+  logEntries(request: PostEntriesRequest): Promise<PostEntriesResponse>;
   pause(request: PauseRequest): Promise<PauseResponse>;
   resume(): Promise<void>;
   // Opens the one EventSource; the returned function closes it.
   subscribe(handlers: EventHandlers): () => void;
 }
 
-async function send(path: string, body?: object): Promise<Response> {
+type WriteMethod = 'POST' | 'PATCH';
+
+async function send(
+  path: string,
+  body?: object,
+  method: WriteMethod = 'POST',
+): Promise<Response> {
   try {
     return await fetch(
       path,
       body === undefined
         ? undefined
         : {
-            method: 'POST',
+            method,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
           },
@@ -105,8 +131,9 @@ async function request<Schema extends z.ZodType>(
   schema: Schema,
   path: string,
   body?: object,
+  method?: WriteMethod,
 ): Promise<z.infer<Schema>> {
-  const response = await send(path, body);
+  const response = await send(path, body, method);
   if (!response.ok) throw await failureOf(response);
   const parsed = schema.safeParse(await readJson(response));
   if (!parsed.success) throw new ApiError({ kind: 'unreadable' });
@@ -159,6 +186,17 @@ export function createApiClient(): ApiClient {
         reminderPath(reminderId, 'skip'),
         skipRequest,
       ),
+    addExercise: (exerciseRequest) =>
+      request(PostExerciseResponseSchema, '/api/exercises', exerciseRequest),
+    updateExercise: (exerciseId, exerciseRequest) =>
+      request(
+        PatchExerciseResponseSchema,
+        `/api/exercises/${encodeURIComponent(exerciseId)}`,
+        exerciseRequest,
+        'PATCH',
+      ),
+    logEntries: (entriesRequest) =>
+      request(PostEntriesResponseSchema, '/api/entries', entriesRequest),
     pause: (pauseRequest) =>
       request(PauseResponseSchema, '/api/pause', pauseRequest),
     async resume() {
@@ -175,6 +213,10 @@ export function createApiClient(): ApiClient {
       source.addEventListener('changed', (event: MessageEvent<string>) => {
         const changed = parseEvent(ChangedEventSchema, event);
         if (changed) handlers.onChanged(changed.kind);
+      });
+      source.addEventListener('openLogForm', (event: MessageEvent<string>) => {
+        const opened = parseEvent(OpenLogFormEventSchema, event);
+        if (opened) handlers.onOpenLogForm(opened.reminderId);
       });
       // A retry before the first open is still the first connection.
       let stream: 'connecting' | 'open' | 'lost' = 'connecting';

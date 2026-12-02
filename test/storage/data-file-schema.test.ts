@@ -1,4 +1,4 @@
-import { mkdir, readdir } from 'node:fs/promises';
+import { mkdir, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
@@ -39,10 +39,11 @@ async function expectLoads(file: unknown): Promise<void> {
   await expect(openJsonStore({ dataDir, clock })).resolves.toBeDefined();
 }
 
-// Refused as invalid: set aside, and the refusal names the first failing
-// field by its dot-joined path.
+// Refused as invalid: the refusal names the first failing field by its
+// dot-joined path, and data.json is left untouched (GH-51 AC 6).
 async function expectRefused(file: unknown, path: string): Promise<void> {
   await writeDataFile(dataDir, file);
+  const before = await readFile(join(dataDir, 'data.json'), 'utf8');
 
   const error = await openJsonStore({ dataDir, clock }).then(
     () => undefined,
@@ -51,9 +52,8 @@ async function expectRefused(file: unknown, path: string): Promise<void> {
 
   expect(error).toBeInstanceOf(LoadRefusedError);
   expect(error instanceof Error ? error.message : '').toContain(path);
-  expect(await readdir(dataDir)).toContain(
-    'data.json.invalid-20261120T091530Z',
-  );
+  expect(await readdir(dataDir)).toEqual(['data.json']);
+  expect(await readFile(join(dataDir, 'data.json'), 'utf8')).toBe(before);
 }
 
 function without(value: object, key: string): unknown {

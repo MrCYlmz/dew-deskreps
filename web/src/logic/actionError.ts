@@ -1,4 +1,15 @@
-export type ActionName = 'done' | 'snooze' | 'skip' | 'pause' | 'resume';
+export type ActionName =
+  | 'done'
+  | 'log'
+  | 'snooze'
+  | 'skip'
+  | 'pause'
+  | 'resume'
+  | 'add'
+  | 'save'
+  | 'disable'
+  | 'enable'
+  | 'remove';
 
 export type ActionFailure =
   | { kind: 'daemon'; message: string }
@@ -7,10 +18,16 @@ export type ActionFailure =
 
 const prefixes: Record<ActionName, string> = {
   done: 'Couldn’t log it.',
+  log: 'Couldn’t log it.',
   snooze: 'Couldn’t snooze.',
   skip: 'Couldn’t skip.',
   pause: 'Couldn’t pause.',
   resume: 'Couldn’t resume.',
+  add: 'Couldn’t add the exercise.',
+  save: 'Couldn’t save the changes.',
+  disable: 'Couldn’t disable it.',
+  enable: 'Couldn’t enable it.',
+  remove: 'Couldn’t remove it.',
 };
 
 // A fixed sentence per action, then what went wrong; the daemon's message is
@@ -22,12 +39,14 @@ export function actionErrorText(
   return `${prefixes[action]} ${failureText(failure)}`;
 }
 
+export function withFullStop(message: string): string {
+  return /[.!?]$/.test(message) ? message : `${message}.`;
+}
+
 function failureText(failure: ActionFailure): string {
   switch (failure.kind) {
     case 'daemon':
-      return /[.!?]$/.test(failure.message)
-        ? failure.message
-        : `${failure.message}.`;
+      return withFullStop(failure.message);
     case 'unreachable':
       return 'Can’t reach the daemon. Check that DeskReps is running, then try again.';
     case 'unreadable':

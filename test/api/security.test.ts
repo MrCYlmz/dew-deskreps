@@ -716,6 +716,9 @@ describe('every registered route', () => {
         'GET /api/state',
         'GET /api/config',
         'GET /api/exercises',
+        // GH-6 AC 1, AC 2
+        'POST /api/exercises',
+        'PATCH /api/exercises/:id',
         'GET /api/entries',
         'POST /api/entries',
         'GET /api/reminders',

@@ -8,6 +8,7 @@ import {
   type HistoryWindow,
 } from '../domain/history.js';
 import type {
+  ChangeKind,
   Clock,
   LiveUpdates,
   Logger,
@@ -34,6 +35,7 @@ import {
   type ReminderStatus,
   type Suggestion,
 } from '../domain/types.js';
+import { describeForLog } from '../storage/errors.js';
 
 const MS_PER_MINUTE = 60_000;
 
@@ -44,6 +46,8 @@ export type RefusalCode =
   | 'reminder_not_open'
   | 'no_suggestion'
   | 'exercise_archived'
+  | 'exercise_name_taken'
+  | 'exercise_has_entries'
   | 'limit_reached'
   | 'not_paused'
   | 'storage_error';
@@ -107,6 +111,13 @@ export interface ReminderFilter extends HistoryWindow {
   status?: ReminderStatus | undefined;
 }
 
+// What a request's change makes of the stored data: `next` is written, and
+// undefined writes nothing; `answer` is what the request resolves to.
+export interface DataChange<T> {
+  next: DataFile | undefined;
+  answer: T;
+}
+
 export interface ReminderService {
   // One scheduler step (SPEC §4.1 timing); resolves even when its write
   // fails (§3.5).
@@ -129,6 +140,13 @@ export interface ReminderService {
   // Resolves to the pause's end.
   pause(request: PauseRequest): Promise<Date>;
   resume(): Promise<void>;
+  // A request's change of stored data of `kind`, run in turn with every other
+  // change on the data the one before left. The write is all or nothing; once
+  // written, `kind` is published as changed.
+  changeData<T>(
+    kind: ChangeKind,
+    change: (data: DataFile, now: Date) => DataChange<T>,
+  ): Promise<T>;
   isPaused(): boolean;
   // Runs after each manual resume and each resume at `until`, once the
   // resume's changes are made; not when a long sleep ends a pause.
@@ -171,6 +189,10 @@ export function createReminderService({
   // The state SPEC §3.4 keeps in memory only.
   let intervalStart = startedAt;
   let firedWith: { reminderId: string; values: FiredWith } | undefined;
+  let lastNag: { reminderId: string; at: Date } | undefined;
+  // The reminder whose nag or missed write failed and was logged, until one
+  // of its nag or missed writes succeeds (AC 9).
+  let failureLoggedFor: string | undefined;
   let pausedUntil: Date | undefined;
   const resumedListeners: (() => void)[] = [];
   // A scheduler transition whose write failed, written with the next write
@@ -185,8 +207,10 @@ export function createReminderService({
   let newDay = false;
   // SPEC §5 lifecycle: at most one notification, for the pending reminder.
   let shown: { reminderId: string; notification: OpenNotification } | undefined;
-  // A reminder this step made pending, to notify once the step ends.
+  // A reminder this step made pending or nagged, to notify once the step
+  // ends.
   let fired: Reminder | undefined;
+  let nagged: Reminder | undefined;
   let stopping = false;
 
   function current(): DataFile {
@@ -263,6 +287,29 @@ export function createReminderService({
     }
   }
 
+  // AC 9 (GH-8): a nag or missed step whose write failed is not kept, so a
+  // later tick takes it again; a failure that repeats on each retry is logged
+  // once. Resolves to whether it was written.
+  async function writeStep(
+    next: DataFile,
+    reminderId: string,
+    stepName: 'nag' | 'missed marking',
+  ): Promise<boolean> {
+    try {
+      await write(next);
+      if (failureLoggedFor === reminderId) failureLoggedFor = undefined;
+      return true;
+    } catch (error) {
+      writeFailed = true;
+      if (failureLoggedFor === reminderId) return false;
+      failureLoggedFor = reminderId;
+      logger.warn(
+        `the ${stepName} of reminder ${reminderId} could not be saved: ${describeForLog(error)}`,
+      );
+      return false;
+    }
+  }
+
   // A25: only a smaller data file lowers the count.
   function limitStands(data: DataFile): boolean {
     return reminderLimitHit && data.reminders.length >= MAX_REMINDERS;
@@ -276,6 +323,7 @@ export function createReminderService({
   function closedOpenReminder(now: Date): void {
     intervalStart = now;
     firedWith = undefined;
+    lastNag = undefined;
   }
 
   // After entries are stored: resolving the open reminder starts the next
@@ -309,12 +357,14 @@ export function createReminderService({
 
   // After every step (SPEC §5 lifecycle, SR-13): the notification closes
   // once its reminder leaves pending by any path, or a pause starts; a
-  // reminder the step fired plays the sound and gets a new one (FR-7).
+  // reminder the step fired or nagged plays its sound and gets a new one
+  // (FR-7, FR-12).
   function followNotification(): void {
     const open = openReminderOf(current().reminders);
     const stillShown =
       shown !== undefined &&
       fired === undefined &&
+      nagged === undefined &&
       pausedUntil === undefined &&
       open?.id === shown.reminderId &&
       open.status === 'pending';
@@ -322,11 +372,15 @@ export function createReminderService({
       shown.notification.close();
       shown = undefined;
     }
-    const firing = fired;
+    const firing = fired ?? nagged;
+    const soundName = fired === undefined ? 'nag' : 'reminder';
     fired = undefined;
+    nagged = undefined;
     if (firing === undefined || pausedUntil !== undefined || stopping) return;
-    sound.playReminder().catch((error: unknown) => {
-      logger.warn(`the reminder sound failed: ${messageOf(error)}`);
+    const playing =
+      soundName === 'nag' ? sound.playNag() : sound.playReminder();
+    playing.catch((error: unknown) => {
+      logger.warn(`the ${soundName} sound failed: ${messageOf(error)}`);
     });
     const notification = notifier.showReminder(noticeFor(firing));
     shown = { reminderId: firing.id, notification };
@@ -516,6 +570,7 @@ export function createReminderService({
   async function markMissed(at: Date): Promise<boolean> {
     const data = current();
     firedWith = undefined;
+    lastNag = undefined;
     if (!data.reminders.some(isOpen)) return false;
     await writeTransition({
       ...data,
@@ -638,6 +693,8 @@ export function createReminderService({
         await writeTransition(withReminder(data, refire));
         fired = refire;
         events.changed('reminders');
+      } else if (open.status === 'pending') {
+        await nagOrMarkMissed(data, open, now);
       }
       return;
     }
@@ -667,6 +724,46 @@ export function createReminderService({
     });
     fired = created;
     events.changed('reminders');
+  }
+
+  // FR-12, FR-28: a nag is due nagRepeatMinutes after the later of firedAt
+  // and the last nag; with no nag left the reminder becomes missed instead.
+  // SPEC §4.1 timing: one step per tick; once the time it would have become
+  // missed without a gap has passed, it becomes missed without a nag.
+  async function nagOrMarkMissed(
+    data: DataFile,
+    reminder: Reminder,
+    now: Date,
+  ): Promise<void> {
+    const { nagRepeatMinutes, maxNags } = firedValues(reminder);
+    const clockStart = nagClockStart(reminder);
+    if (now < minutesAfter(clockStart, nagRepeatMinutes)) return;
+    const stepsLeft = Math.max(maxNags - reminder.nagCount, 0) + 1;
+    const missedTime = minutesAfter(clockStart, nagRepeatMinutes * stepsLeft);
+    if (now < missedTime) {
+      const nag: Reminder = { ...reminder, nagCount: reminder.nagCount + 1 };
+      if (!(await writeStep(withReminder(data, nag), reminder.id, 'nag'))) {
+        return;
+      }
+      lastNag = { reminderId: reminder.id, at: now };
+      nagged = nag;
+      logger.info(`reminder ${reminder.id} nag ${String(nag.nagCount)}`);
+    } else {
+      const next = withReminder(data, missed(reminder, now));
+      if (!(await writeStep(next, reminder.id, 'missed marking'))) return;
+      closedOpenReminder(now);
+      logger.info(`reminder ${reminder.id} missed`);
+    }
+    events.changed('reminders');
+  }
+
+  function nagClockStart(reminder: Reminder): Date {
+    // Every fire sets firedAt; fireTime is the fire of a reminder stored
+    // without one.
+    const firedAt = new Date(reminder.firedAt ?? reminder.fireTime);
+    return lastNag?.reminderId === reminder.id && lastNag.at > firedAt
+      ? lastNag.at
+      : firedAt;
   }
 
   return {
@@ -892,6 +989,16 @@ export function createReminderService({
           events.changed('reminders');
         }
         resumed(now);
+      }),
+
+    changeData: (kind, change) =>
+      serialized(async () => {
+        const { next, answer } = change(current(), clock.now());
+        if (next !== undefined) {
+          await writeRequest(next);
+          events.changed(kind);
+        }
+        return answer;
       }),
 
     isPaused: () => pausedUntil !== undefined,

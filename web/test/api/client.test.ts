@@ -8,7 +8,10 @@ import type {
 import { ApiError, createApiClient } from '../../src/api/client';
 import {
   MISSED_REMINDER_ID,
+  NEW_ENTRY_ID,
+  NEW_EXERCISE_ID,
   OPEN_REMINDER_ID,
+  PUSH_UPS_ID,
   configWith,
   isoFromLocalTime,
   missedReminderWith,
@@ -475,4 +478,359 @@ describe('createApiClient writes', () => {
 
     await failureOf(createApiClient().skip(OPEN_REMINDER_ID, {}));
   });
+});
+
+describe('createApiClient exercise writes (GH-6 AC 1, 2)', () => {
+  const lunges = {
+    ...pushUps,
+    id: NEW_EXERCISE_ID,
+    name: 'Lunges',
+    category: 'legs',
+    defaultTarget: 10,
+    maxTarget: 20,
+  } as const;
+
+  it('sends Add as POST /api/exercises with the request as JSON and resolves with the stored exercise', async () => {
+    const fetchMock = answeringJson(lunges, 201);
+    const request = {
+      name: 'Lunges',
+      unit: 'reps',
+      category: 'legs',
+      defaultTarget: 10,
+      maxTarget: 20,
+      disabled: false,
+    } as const;
+
+    await expect(createApiClient().addExercise(request)).resolves.toEqual(
+      lunges,
+    );
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/exercises');
+    expect(sent.method).toBe('POST');
+    expect(sent.contentType).toBe('application/json');
+    expect(JSON.parse(sent.body ?? 'null')).toEqual(request);
+  });
+
+  it('sends a change as PATCH /api/exercises/:id with only the given fields and resolves with the stored exercise', async () => {
+    const disabled = { ...pushUps, disabled: true };
+    const fetchMock = answeringJson(disabled);
+
+    await expect(
+      createApiClient().updateExercise(PUSH_UPS_ID, { disabled: true }),
+    ).resolves.toEqual(disabled);
+
+    expect(await sentRequest(fetchMock)).toEqual({
+      path: `/api/exercises/${PUSH_UPS_ID}`,
+      query: {},
+      method: 'PATCH',
+      contentType: 'application/json',
+      body: '{"disabled":true}',
+    });
+  });
+
+  it('sends a cleared max target as null', async () => {
+    const fetchMock = answeringJson(pushUps);
+
+    await createApiClient().updateExercise(PUSH_UPS_ID, { maxTarget: null });
+
+    const sent = await sentRequest(fetchMock);
+    expect(JSON.parse(sent.body ?? 'null')).toEqual({ maxTarget: null });
+  });
+
+  it('sends Remove as PATCH with { active: false }', async () => {
+    const fetchMock = answeringJson({ ...pushUps, active: false });
+
+    await createApiClient().updateExercise(PUSH_UPS_ID, { active: false });
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.method).toBe('PATCH');
+    expect(JSON.parse(sent.body ?? 'null')).toEqual({ active: false });
+  });
+
+  it('puts the exercise id into the path encoded', async () => {
+    const fetchMock = answeringJson(pushUps);
+
+    await createApiClient().updateExercise('a/b?c', { disabled: false });
+
+    const [input] = fetchMock.mock.calls[0] ?? [];
+    const url =
+      input instanceof Request
+        ? input.url
+        : input instanceof URL
+          ? input.href
+          : (input ?? '');
+    expect(url.endsWith('/api/exercises/a%2Fb%3Fc')).toBe(true);
+  });
+
+  const exerciseWrites = [
+    {
+      write: 'addExercise',
+      call: () =>
+        createApiClient().addExercise({
+          name: 'Lunges',
+          unit: 'reps',
+          category: 'legs',
+          defaultTarget: 10,
+        }),
+    },
+    {
+      write: 'updateExercise',
+      call: () =>
+        createApiClient().updateExercise(PUSH_UPS_ID, { disabled: true }),
+    },
+  ];
+
+  describe.each(exerciseWrites)(
+    '$write with an answer that breaks the contract',
+    ({ call }) => {
+      it('rejects as unreadable when a field is missing', async () => {
+        answeringJson({ ...pushUps, hasEntries: undefined });
+
+        expect((await failureOf(call())).failure).toEqual({
+          kind: 'unreadable',
+        });
+      });
+
+      it('rejects as unreadable when a field has the wrong type', async () => {
+        answeringJson({ ...pushUps, defaultTarget: '15' });
+
+        expect((await failureOf(call())).failure).toEqual({
+          kind: 'unreadable',
+        });
+      });
+
+      it('rejects as unreadable when the exercise is wrapped in another object', async () => {
+        answeringJson({ exercise: pushUps });
+
+        expect((await failureOf(call())).failure).toEqual({
+          kind: 'unreadable',
+        });
+      });
+
+      it('rejects as unreadable when the body is not JSON', async () => {
+        answeringText('<html>Bad gateway</html>');
+
+        expect((await failureOf(call())).failure).toEqual({
+          kind: 'unreadable',
+        });
+      });
+    },
+  );
+
+  it.each([
+    {
+      code: 'exercise_name_taken',
+      status: 409,
+      message: 'Another exercise is called Push-ups',
+    },
+    {
+      code: 'limit_reached',
+      status: 409,
+      message: 'At most 500 exercises can be stored',
+    },
+    {
+      code: 'invalid_request',
+      status: 400,
+      message: 'maxTarget must not be below defaultTarget',
+    },
+  ] as const)(
+    "rejects Add with the daemon's $code and message",
+    async ({ code, status, message }) => {
+      answeringJson({ error: { code, message } }, status);
+
+      expect(
+        (
+          await failureOf(
+            createApiClient().addExercise({
+              name: 'Push-ups',
+              unit: 'reps',
+              category: 'push',
+              defaultTarget: 15,
+            }),
+          )
+        ).failure,
+      ).toEqual({ kind: 'daemon', code, message });
+    },
+  );
+
+  it.each([
+    {
+      code: 'exercise_has_entries',
+      status: 409,
+      message: 'The unit cannot change once the exercise has entries',
+    },
+    {
+      code: 'exercise_archived',
+      status: 409,
+      message: 'The exercise is archived',
+    },
+    { code: 'not_found', status: 404, message: 'The exercise does not exist' },
+  ] as const)(
+    "rejects a change with the daemon's $code and message",
+    async ({ code, status, message }) => {
+      answeringJson({ error: { code, message } }, status);
+
+      expect(
+        (
+          await failureOf(
+            createApiClient().updateExercise(PUSH_UPS_ID, { unit: 'seconds' }),
+          )
+        ).failure,
+      ).toEqual({ kind: 'daemon', code, message });
+    },
+  );
+
+  it('rejects an exercise write as unreachable when the daemon cannot be reached', async () => {
+    vi.stubGlobal('fetch', () =>
+      Promise.reject(new TypeError('Failed to fetch')),
+    );
+
+    expect(
+      (
+        await failureOf(
+          createApiClient().updateExercise(PUSH_UPS_ID, { active: false }),
+        )
+      ).failure,
+    ).toEqual({ kind: 'unreachable' });
+  });
+});
+
+describe('createApiClient().logEntries (GH-23 AC 5, 6)', () => {
+  const entry = {
+    id: NEW_ENTRY_ID,
+    exerciseId: PUSH_UPS_ID,
+    amount: 20,
+    sets: 2,
+    at: isoFromLocalTime(10, 3),
+    reminderId: OPEN_REMINDER_ID,
+    note: 'felt good',
+  };
+  const logged = {
+    entries: [entry],
+    reminder: reminderWith({
+      status: 'done',
+      resolvedAt: isoFromLocalTime(10, 5),
+    }),
+  };
+  const request = {
+    entries: [
+      {
+        exerciseId: PUSH_UPS_ID,
+        amount: 20,
+        sets: 2,
+        at: isoFromLocalTime(10, 3),
+        note: 'felt good',
+      },
+    ],
+    reminderId: OPEN_REMINDER_ID,
+  };
+  const call = () => createApiClient().logEntries(request);
+
+  it('sends POST /api/entries with the request as JSON and resolves with the parsed answer', async () => {
+    const fetchMock = answeringJson(logged, 201);
+
+    await expect(call()).resolves.toEqual(logged);
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/entries');
+    expect(sent.method).toBe('POST');
+    expect(sent.contentType).toBe('application/json');
+    expect(JSON.parse(sent.body ?? 'null')).toEqual(request);
+  });
+
+  it('resolves with a null reminder for a manual log', async () => {
+    const manual = {
+      entries: [{ ...entry, reminderId: undefined }],
+      reminder: null,
+    };
+    answeringJson(manual, 201);
+
+    await expect(
+      createApiClient().logEntries({
+        entries: [{ exerciseId: PUSH_UPS_ID, amount: 20 }],
+      }),
+    ).resolves.toEqual(manual);
+  });
+
+  it.each([
+    { case: 'the reminder is missing', body: { entries: [entry] } },
+    { case: 'the entries are missing', body: { reminder: null } },
+    {
+      case: 'an entry lacks its id',
+      body: { ...logged, entries: [{ ...entry, id: undefined }] },
+    },
+  ])('rejects as unreadable when $case', async ({ body }) => {
+    answeringJson(body, 201);
+
+    expect((await failureOf(call())).failure).toEqual({ kind: 'unreadable' });
+  });
+
+  it.each([
+    {
+      case: 'an amount is a string',
+      body: { ...logged, entries: [{ ...entry, amount: '20' }] },
+    },
+    { case: 'the reminder is a string', body: { ...logged, reminder: 'done' } },
+  ])('rejects as unreadable when $case', async ({ body }) => {
+    answeringJson(body, 201);
+
+    expect((await failureOf(call())).failure).toEqual({ kind: 'unreadable' });
+  });
+
+  it('rejects as unreadable when the body is not JSON', async () => {
+    answeringText('<html>Bad gateway</html>', 201);
+
+    expect((await failureOf(call())).failure).toEqual({ kind: 'unreadable' });
+  });
+
+  it('rejects as unreachable when the daemon cannot be reached', async () => {
+    vi.stubGlobal('fetch', () =>
+      Promise.reject(new TypeError('Failed to fetch')),
+    );
+
+    expect((await failureOf(call())).failure).toEqual({ kind: 'unreachable' });
+  });
+
+  it.each([
+    { code: 'reminder_not_open', status: 409, message: 'The reminder is done' },
+    {
+      code: 'exercise_archived',
+      status: 409,
+      message: 'The exercise is archived',
+    },
+    {
+      code: 'unknown_exercise',
+      status: 400,
+      message: 'No exercise has this id',
+    },
+    {
+      code: 'invalid_request',
+      status: 400,
+      message: 'entries.0.at must not be in the future',
+    },
+    {
+      code: 'limit_reached',
+      status: 409,
+      message: 'At most 50000 entries can be stored',
+    },
+    { code: 'not_found', status: 404, message: 'No such reminder' },
+    {
+      code: 'storage_error',
+      status: 500,
+      message: 'The data could not be saved; nothing changed',
+    },
+  ] as const)(
+    "rejects with the daemon's $code and message",
+    async ({ code, status, message }) => {
+      answeringJson({ error: { code, message } }, status);
+
+      expect((await failureOf(call())).failure).toEqual({
+        kind: 'daemon',
+        code,
+        message,
+      });
+    },
+  );
 });
