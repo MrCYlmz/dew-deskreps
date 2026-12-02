@@ -106,6 +106,7 @@ describe('createApiClient().subscribe', () => {
     expect(subscriber.onOpenLogForm).toHaveBeenCalledWith(OPEN_REMINDER_ID);
     expect(subscriber.onState).not.toHaveBeenCalled();
     expect(subscriber.onChanged).not.toHaveBeenCalled();
+    expect(subscriber.onClosed).not.toHaveBeenCalled();
   });
 
   it('drops an openLogForm event that breaks the contract', () => {

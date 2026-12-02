@@ -450,6 +450,79 @@ describe('Log form while the log is sent (AC 5)', () => {
   });
 });
 
+// A form being sent is not replaced; the opener waits until the answer
+// arrives (product owner, 2026-12-02).
+describe.each([
+  {
+    opener: 'a missed item’s Log other…',
+    open: async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(button('Log other…, 10:32 reminder'));
+    },
+  },
+  {
+    opener: 'an openLogForm for another reminder',
+    open: async (
+      _user: ReturnType<typeof userEvent.setup>,
+      daemon: FakeDaemon,
+    ) => {
+      await daemon.sendOpenLogForm(MISSED_REMINDER_ID);
+    },
+  },
+])('$opener while a reminder’s log is sent (AC 1, 6)', ({ open }) => {
+  async function sendingForOpenReminder() {
+    const user = userEvent.setup();
+    const daemon = fakeDaemon({
+      state: stateWith({ openReminder: openAt1000, nextDueAt: null }),
+      missed: [pushUpsAt1032],
+    });
+    const answer = deferred<PostEntriesResponse>();
+    daemon.api.logEntries.mockReturnValue(answer.promise);
+    await renderToday(daemon);
+    const fields = await openForReminder(user);
+    await user.type(fields.note(), 'ok');
+    await user.click(fields.submit());
+    return { user, daemon, answer };
+  }
+
+  it('does not replace the form being sent', async () => {
+    const { user, daemon } = await sendingForOpenReminder();
+
+    await open(user, daemon);
+
+    const form = logForm(forOpenReminder);
+    expect(openLogForms()).toEqual([form]);
+    expect(isBusy(form)).toBe(true);
+    expect(logFields(form).note()).toHaveValue('ok');
+  });
+
+  it.each([
+    {
+      case: 'a 500',
+      error: daemonError('internal_error', 'Something went wrong.'),
+      text: 'Couldn’t log it. Something went wrong.',
+    },
+    {
+      case: 'a network failure',
+      error: daemonUnreachable(),
+      text: 'Couldn’t log it. Can’t reach the daemon. Check that DeskReps is running, then try again.',
+    },
+  ])(
+    'shows $case above the form that was sent, with its input kept',
+    async ({ error, text }) => {
+      const { user, daemon, answer } = await sendingForOpenReminder();
+      await open(user, daemon);
+
+      answer.reject(error);
+
+      const form = logForm(forOpenReminder);
+      expect(await findAlertWithText(text, form)).toBeInTheDocument();
+      expect(openLogForms()).toEqual([form]);
+      expect(logFields(form).note()).toHaveValue('ok');
+      expect(isBusy(form)).toBe(false);
+    },
+  );
+});
+
 describe('Log form input checks before sending (AC 4)', () => {
   it.each(['', '0', '10001', '1.5'])(
     'refuses the amount "%s" without sending',

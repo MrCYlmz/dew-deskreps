@@ -474,6 +474,36 @@ describe('Cancel and Escape (AC 7)', () => {
     expect(manualLogButton()).toHaveFocus();
   });
 
+  it.each([
+    {
+      opener: 'the card’s Log other…',
+      reminderId: OPEN_REMINDER_ID,
+      press: () => cardLogOther(),
+      heading: forOpenReminder,
+    },
+    {
+      opener: 'a missed item’s Log other…',
+      reminderId: pushUpsAt1032.id,
+      press: () => button('Log other…, 10:32 reminder'),
+      heading: forMissedReminder,
+    },
+  ])(
+    'returns focus to $opener after Cancel when it was pressed on the form openLogForm opened for its reminder',
+    async ({ reminderId, press, heading }) => {
+      const user = userEvent.setup();
+      const daemon = fakeDaemon({ state: pending, missed: [pushUpsAt1032] });
+      await renderToday(daemon);
+      await daemon.sendOpenLogForm(reminderId);
+      await findLogForm(heading);
+      await user.click(press());
+
+      await user.click(logFields(logForm(heading)).cancel());
+
+      expect(openLogForms()).toEqual([]);
+      expect(press()).toHaveFocus();
+    },
+  );
+
   it('returns focus to the Log button when the opener is gone', async () => {
     const user = userEvent.setup();
     const daemon = fakeDaemon({ state: pending });
