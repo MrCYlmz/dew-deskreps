@@ -10,7 +10,7 @@
     "dev": "concurrently --kill-others --names daemon,web \"tsx watch src/daemon/main.ts\" \"vite web\"",
     "build": "tsc -p tsconfig.build.json && vite build web",
     "start": "node dist/daemon/main.js",
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.web.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json",
     "lint": "eslint --max-warnings 0 . && prettier --check .",
     "test": "vitest run"
   },
