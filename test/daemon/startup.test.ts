@@ -21,7 +21,11 @@ import {
   StateResponseSchema,
   type StateResponse,
 } from '../../src/api/contract.js';
-import { DEFAULT_CONFIG, type Config } from '../../src/config.js';
+import {
+  DEFAULT_CONFIG,
+  STOP_WRITE_WAIT_MS,
+  type Config,
+} from '../../src/config.js';
 import { runDaemon, type DaemonRun } from '../../src/daemon/startup.js';
 import { DataFileSchema, type DataFile } from '../../src/domain/types.js';
 import { instant, MINUTE, sessionStart } from '../helpers/app.js';
@@ -45,7 +49,11 @@ import {
   clearForeignOwners,
   reportForeignOwner,
 } from '../helpers/foreign-owner.js';
-import { holdDataWrites, releaseHeldWrites } from '../helpers/held-writes.js';
+import {
+  holdDataWrites,
+  releaseHeldWrites,
+  type HeldWrite,
+} from '../helpers/held-writes.js';
 import {
   acceptsConnection,
   errorCode,
@@ -746,6 +754,90 @@ describe('stop (AC 16)', () => {
       JSON.parse(await readFile(join(where.dataDir, 'data.json'), 'utf8')),
     );
     expect(stored.entries.map(({ amount }) => amount)).toEqual([17]);
+  });
+});
+
+// Security review F1 (SR-7): the port bind alone keeps a second daemon away,
+// so the port stays bound while a write queued before the signal is pending
+// and is freed only once it settles or STOP_WRITE_WAIT_MS has passed.
+describe('the port during the stop (SR-7, GH-51 security F1)', () => {
+  // The error code of a bind on 127.0.0.1:`port`, as a second daemon would
+  // try it; undefined when the bind succeeds.
+  async function bindError(port: number): Promise<string | undefined> {
+    const second = createServer();
+    return new Promise((resolve) => {
+      second.once('error', (error: NodeJS.ErrnoException) => {
+        resolve(error.code);
+      });
+      second.listen(port, '127.0.0.1', () => {
+        second.close(() => {
+          resolve(undefined);
+        });
+      });
+    });
+  }
+
+  // A daemon with a POST /api/entries whose write waits at its final rename.
+  async function startWithPendingWrite(where: Folders): Promise<{
+    started: Started & { port: number };
+    held: HeldWrite;
+    posted: Promise<unknown>;
+  }> {
+    const pushUps = exercise();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [pushUps] }));
+    const started = await startLoaded(where);
+    const held = holdDataWrites();
+    const posted = fetch(url(started.port, '/api/entries'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        entries: [{ exerciseId: pushUps.id, amount: 17 }],
+      }),
+    }).catch(() => undefined);
+    await held.reached;
+    return { started, held, posted };
+  }
+
+  test.each(['SIGTERM', 'SIGINT'])(
+    'after %s the port stays bound while a write queued before the signal is pending, and is free once it settles',
+    async (signal) => {
+      const where = await folders();
+      const { started, held, posted } = await startWithPendingWrite(where);
+
+      started.process.emit(signal);
+      await vi.waitFor(() => {
+        expect(started.logger.messages('info')).toContain('stopping');
+      });
+      await settle();
+
+      expect(await bindError(started.port)).toBe('EADDRINUSE');
+
+      held.release();
+      expect(await started.run.exited).toBe(0);
+      await posted;
+      expect(await bindError(started.port)).toBeUndefined();
+    },
+  );
+
+  test('a write still pending after STOP_WRITE_WAIT_MS keeps the port bound until the wait ends, then the port is free', async () => {
+    const where = await folders();
+    const { started, held, posted } = await startWithPendingWrite(where);
+
+    started.process.emit('SIGTERM');
+    await vi.waitFor(() => {
+      expect(started.logger.messages('info')).toContain('stopping');
+    });
+    await settle();
+    await started.clock.runFor(STOP_WRITE_WAIT_MS - 1);
+    await settle();
+
+    expect(await bindError(started.port)).toBe('EADDRINUSE');
+
+    await started.clock.runFor(1);
+    expect(await started.run.exited).toBe(0);
+    expect(await bindError(started.port)).toBeUndefined();
+    held.release();
+    await posted;
   });
 });
 
