@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'vitest';
 
 import { ConfigResponseSchema } from '../../src/api/contract.js';
-import type { Config } from '../../src/config.js';
+import { DEFAULT_CONFIG, type Config } from '../../src/config.js';
 import {
   openTestApp,
   testConfig,
@@ -9,7 +9,8 @@ import {
   type TestAppOptions,
 } from '../helpers/app.js';
 
-// AC 18: GET /api/config answers the Config (SPEC §7).
+// AC 18: GET /api/config answers the Config (SPEC §7). GH-51 AC 3: built
+// from the constants in src/config.ts, in the same shape as before.
 
 let harness: TestApp | undefined;
 
@@ -24,6 +25,17 @@ async function open(options: TestAppOptions = {}): Promise<TestApp> {
 }
 
 describe('GET /api/config', () => {
+  test('answers the config built from the constants in the contract’s Config shape', async () => {
+    const app = await open({ config: DEFAULT_CONFIG });
+
+    const response = await app.send('/api/config');
+
+    expect(response.status).toBe(200);
+    expect(ConfigResponseSchema.parse(await response.json())).toEqual(
+      DEFAULT_CONFIG,
+    );
+  });
+
   test('answers the daemon’s config', async () => {
     const config: Config = {
       ...testConfig,
