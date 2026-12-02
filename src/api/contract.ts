@@ -195,7 +195,6 @@ export const WarningCodeSchema = z.enum([
   'sound_file_unusable',
   'storage_write_failed',
   'data_limit_reached',
-  'no_tab_connected',
   'mic_stuck',
   'mic_check_failed',
 ]);
