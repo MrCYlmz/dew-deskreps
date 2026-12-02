@@ -8,6 +8,7 @@ import {
 import type { Exercise, NewEntry } from '../../../../src/api/contract';
 import {
   amountHint,
+  exerciseChoices,
   logFormErrors,
   newEntryFrom,
   timeHint,
@@ -92,21 +93,12 @@ export function LogForm({
     formRef.current?.querySelector<HTMLElement>(INVALID_FIELD)?.focus();
   }, [focusInvalid]);
 
-  // Without an exercise at opening, the first one added since is chosen.
-  const exerciseId =
-    values.exerciseId ||
-    (exercises.find((exercise) => exercise.active)?.id ?? '');
-  const fetched = exercises.find((exercise) => exercise.id === exerciseId);
-  if (fetched) lastChosen.current = fetched;
-  const chosen =
-    fetched ??
-    (lastChosen.current?.id === exerciseId ? lastChosen.current : null);
-  const choices = exercises.filter(
-    (exercise) => exercise.active || exercise.id === exerciseId,
+  const { exerciseId, chosen, choices } = exerciseChoices(
+    exercises,
+    values.exerciseId,
+    lastChosen.current,
   );
-  if (chosen && !choices.some((exercise) => exercise.id === chosen.id)) {
-    choices.push(chosen);
-  }
+  lastChosen.current = chosen;
 
   function change(field: LogFormField, value: string): void {
     setValues((current) => ({ ...current, [field]: value }));
@@ -136,10 +128,10 @@ export function LogForm({
           });
           setErrors(checked);
           setAlert(null);
-          if (Object.keys(checked).length > 0 || !fetched) {
+          if (Object.keys(checked).length > 0 || !chosen) {
             setFocusInvalid((count) => count + 1);
           } else {
-            onSubmit(newEntryFrom(submitted, rule, now), fetched);
+            onSubmit(newEntryFrom(submitted, rule, now), chosen);
           }
         }}
         onKeyDown={(event) => {

@@ -342,17 +342,21 @@ export function useToday(
   }
 
   // At most one form per tab: the same reminder keeps the form and its
-  // input, any other target replaces it (AC 1, UI draft Q3).
+  // input, any other target replaces it (AC 1, UI draft Q3). `openedBy` is
+  // the latest open's, so Cancel returns focus to the button last pressed.
   function openLogForm(
     reminder: Reminder | null,
     openedBy: LogFormStatus['openedBy'],
   ): void {
+    const form = openLog.current;
+    // A form being sent is not replaced; the request is dropped, not queued
+    // (decisions 2026-12-02).
+    if (form?.busy) return;
     if (openedBy === 'event' && document.visibilityState === 'hidden') {
       setLogFormMarker(true);
     }
-    const form = openLog.current;
     if (form && reminder && form.reminder?.id === reminder.id) {
-      showLogForm({ ...form, focusRequest: nextLogId() });
+      showLogForm({ ...form, openedBy, focusRequest: nextLogId() });
       return;
     }
     const now = new Date();

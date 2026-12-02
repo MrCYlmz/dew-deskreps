@@ -135,7 +135,7 @@ function TodayContent({ viewModel }: { viewModel: TodayReady }) {
       }
       log={
         <LogPlace
-          formKey={logForm?.id ?? null}
+          openKey={logForm?.focusRequest ?? null}
           openedByButton={logForm?.openedBy === 'button'}
           status={viewModel.logStatus}
           focus={viewModel.logFocus}

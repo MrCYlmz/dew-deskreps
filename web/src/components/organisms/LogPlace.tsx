@@ -12,9 +12,10 @@ export interface LogPlaceFocusRequest {
 interface LogPlaceProps {
   // The open log form; while none is open, the Log button shows instead.
   children: ComponentChildren;
-  // Changes with each form opened for a new target; null while none is open.
-  formKey: number | null;
-  // False for a form the openLogForm event opened: it has no opener.
+  // Changes each time a form opens, also when the same target opens again;
+  // null while none is open.
+  openKey: number | null;
+  // False when the openLogForm event opened it last: then it has no opener.
   openedByButton: boolean;
   // The confirmation or notice line (UI draft §3.6, §3.7).
   status: string | null;
@@ -25,7 +26,7 @@ interface LogPlaceProps {
 // The one place a log form opens, below the card place (GH-23 UI draft §3.1).
 export function LogPlace({
   children,
-  formKey,
+  openKey,
   openedByButton,
   status,
   focus,
@@ -39,10 +40,10 @@ export function LogPlace({
   // form takes it only in its own effect. The Log button goes as the form
   // opens, which leaves focus on the body.
   useLayoutEffect(() => {
-    if (formKey === null) return;
+    if (openKey === null) return;
     const active = document.activeElement;
     opener.current = openedByButton && active !== document.body ? active : null;
-  }, [formKey]);
+  }, [openKey]);
 
   // Focus moves only while it is in the place or was lost with the form,
   // never away from what the user moved to meanwhile (UI draft §5).
@@ -63,7 +64,7 @@ export function LogPlace({
 
   return (
     <div ref={placeRef} class="log-place">
-      {formKey === null ? (
+      {openKey === null ? (
         <div class="button-row">
           <Button ref={logButtonRef} onClick={onLog}>
             Log

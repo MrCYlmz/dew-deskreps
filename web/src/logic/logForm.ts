@@ -62,6 +62,30 @@ export function logFormPrefill(
   };
 }
 
+// What the Exercise select offers (UI draft §3.3, Q12): the active exercises
+// in the daemon's order, disabled ones included (A2), and the chosen one even
+// once archived or gone, under its name as last fetched (`lastChosen`), so the
+// select never jumps to another exercise. Without an exercise at opening, the
+// first active one added since is chosen.
+export function exerciseChoices(
+  exercises: readonly Exercise[],
+  chosenId: string,
+  lastChosen: Exercise | null,
+): { exerciseId: string; chosen: Exercise | null; choices: Exercise[] } {
+  const exerciseId =
+    chosenId || (exercises.find((exercise) => exercise.active)?.id ?? '');
+  const chosen =
+    exercises.find((exercise) => exercise.id === exerciseId) ??
+    (lastChosen?.id === exerciseId ? lastChosen : null);
+  const choices = exercises.filter(
+    (exercise) => exercise.active || exercise.id === exerciseId,
+  );
+  if (chosen && !choices.some((exercise) => exercise.id === chosen.id)) {
+    choices.push(chosen);
+  }
+  return { exerciseId, chosen, choices };
+}
+
 export function logFormHeading(reminder: Reminder | null): string {
   return reminder
     ? `Log for the ${formatClockTime(reminder.scheduledFor)} reminder`
