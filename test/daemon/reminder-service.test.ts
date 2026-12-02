@@ -42,6 +42,7 @@ import { RecordingLogger } from '../helpers/recording-logger.js';
 import {
   changedKinds,
   connectTab,
+  openEventStream,
   settle,
   stateEvents,
   type EventStream,
@@ -1296,7 +1297,7 @@ describe('marking the open reminders missed (AC 14, FR-27)', () => {
       clock,
       config: () => testConfig,
       startedAt: startup,
-      events: createEventHub({ clock, onNoTabAfterGrace: () => undefined }),
+      events: createEventHub({ clock }),
       notifier: new FakeNotifier(),
       sound: new FakeSoundPlayer(),
       logger: new RecordingLogger(),
@@ -1791,22 +1792,249 @@ describe('actions chosen on the notification (GH-4 ACs 10–12)', () => {
       );
       expect(opened).toEqual([{ reminderId: fired.id }]);
     }
-    expect(app.notifier.noTabHints).toBe(0);
+    expect(app.notifier.browserOpens).toEqual([]);
     expect((await storedReminder(app, fired.id)).status).toBe('pending');
   });
+});
 
-  test('a body click with no tab connected shows the no-tab hint and sets no_tab_connected (A31)', async () => {
+// GH-49 ACs 1–5 (FR-9, A58, A59, SPEC §5): a body click with no tab
+// connected opens the browser at the Notifier port, and the first tab that
+// connects within 60 s of the click gets openLogForm for that reminder.
+describe('the browser handoff (GH-49)', () => {
+  const HANDOFF_MS = 60_000;
+
+  function reminderIdsOpened(events: readonly SentEvent[]): string[] {
+    return events.flatMap((event) =>
+      event.name === 'openLogForm' ? [event.data.reminderId] : [],
+    );
+  }
+
+  async function clickBody(app: TestApp): Promise<void> {
+    app.notifier.last().finish('default');
+    await outcomeHandled(app);
+  }
+
+  async function browserOpened(app: TestApp): Promise<void> {
+    app.notifier.lastBrowserOpen().succeed();
+    await outcomeHandled(app);
+  }
+
+  // A tab connects: every event sent to it so far, its first one included.
+  async function tabConnects(
+    app: TestApp,
+  ): Promise<{ stream: EventStream; sent: SentEvent[] }> {
+    const stream = await openEventStream(app);
+    expect(stream.response.status).toBe(200);
+    const first = await stream.next();
+    await settle();
+    const rest = await stream.eventsSoFar();
+    return {
+      stream,
+      sent: [...(first.type === 'event' ? [first] : []), ...rest],
+    };
+  }
+
+  async function warningCodes(app: TestApp): Promise<string[]> {
+    return (await app.state()).warnings.map(({ code }) => code);
+  }
+
+  test('a body click with no tab connected opens the browser once and shows nothing else (AC 2, AC 5)', async () => {
     const app = await open();
     const fired = await fireFirst(app);
 
-    app.notifier.last().finish('default');
-    await outcomeHandled(app);
+    await clickBody(app);
 
-    expect(app.notifier.noTabHints).toBe(1);
-    expect((await app.state()).warnings.map(({ code }) => code)).toContain(
-      'no_tab_connected',
-    );
+    expect(app.notifier.browserOpens).toHaveLength(1);
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(await warningCodes(app)).toEqual([]);
     expect((await storedReminder(app, fired.id)).status).toBe('pending');
+  });
+
+  test('the first tab that connects gets its state, then openLogForm for the clicked reminder (AC 3)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await clickBody(app);
+    await browserOpened(app);
+    await app.clock.runFor(5_000);
+
+    const { sent } = await tabConnects(app);
+
+    expect(sent.map(({ name }) => name)).toEqual(['state', 'openLogForm']);
+    expect(reminderIdsOpened(sent)).toEqual([fired.id]);
+  });
+
+  test('the handoff is sent once: neither that tab nor a later one gets it again (AC 3)', async () => {
+    const app = await open();
+    await fireFirst(app);
+    await clickBody(app);
+    await browserOpened(app);
+    const { stream: first } = await tabConnects(app);
+
+    const { sent: toSecond } = await tabConnects(app);
+    await first.close();
+    const { sent: toThird } = await tabConnects(app);
+
+    expect(reminderIdsOpened(toSecond)).toEqual([]);
+    expect(reminderIdsOpened(toThird)).toEqual([]);
+  });
+
+  test('a tab that connects while xdg-open still runs gets the handoff (AC 2, AC 3)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await clickBody(app);
+
+    const { sent } = await tabConnects(app);
+
+    expect(reminderIdsOpened(sent)).toEqual([fired.id]);
+  });
+
+  test('a tab that connects 59 s after the click gets the handoff (A58)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await clickBody(app);
+    await browserOpened(app);
+
+    await app.clock.runFor(HANDOFF_MS - 1_000);
+    const { sent } = await tabConnects(app);
+
+    expect(reminderIdsOpened(sent)).toEqual([fired.id]);
+  });
+
+  test('a tab that connects 61 s after the click gets nothing, and nothing is shown or warned (A58)', async () => {
+    const app = await open();
+    await fireFirst(app);
+    await clickBody(app);
+    await browserOpened(app);
+
+    await app.clock.runFor(HANDOFF_MS + 1_000);
+    const { sent } = await tabConnects(app);
+
+    expect(reminderIdsOpened(sent)).toEqual([]);
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(await warningCodes(app)).toEqual([]);
+  });
+
+  test('a reminder snoozed after the click is still handed off (AC 3)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await clickBody(app);
+    await browserOpened(app);
+
+    const snoozed = await app.send(`/api/reminders/${fired.id}/snooze`, {
+      method: 'POST',
+      body: {},
+    });
+    expect(snoozed.status).toBe(200);
+    const { sent } = await tabConnects(app);
+
+    expect(reminderIdsOpened(sent)).toEqual([fired.id]);
+  });
+
+  test.each<[string, (app: TestApp, reminderId: string) => Promise<Response>]>([
+    [
+      'skipped',
+      (app, reminderId) =>
+        app.send(`/api/reminders/${reminderId}/skip`, {
+          method: 'POST',
+          body: {},
+        }),
+    ],
+    [
+      'done',
+      (app, reminderId) =>
+        app.send(`/api/reminders/${reminderId}/done`, {
+          method: 'POST',
+          body: {},
+        }),
+    ],
+    [
+      'done by a log entry',
+      (app, reminderId) =>
+        app.send('/api/entries', {
+          method: 'POST',
+          body: {
+            entries: [{ exerciseId: pullUps.id, amount: 6 }],
+            reminderId,
+          },
+        }),
+    ],
+  ])(
+    'a reminder %s before a tab connects is not handed off (AC 3)',
+    async (_, resolve) => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      await clickBody(app);
+      await browserOpened(app);
+
+      const resolved = await resolve(app, fired.id);
+      expect(resolved.ok).toBe(true);
+      const { sent } = await tabConnects(app);
+
+      expect(reminderIdsOpened(sent)).toEqual([]);
+    },
+  );
+
+  test('a failing xdg-open drops the handoff and shows and warns nothing (AC 4, A59)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await clickBody(app);
+
+    app.notifier.lastBrowserOpen().fail();
+    await outcomeHandled(app);
+    const { sent } = await tabConnects(app);
+
+    expect(reminderIdsOpened(sent)).toEqual([]);
+    expect(app.notifier.shown).toHaveLength(1);
+    expect(await warningCodes(app)).toEqual([]);
+    expect((await storedReminder(app, fired.id)).status).toBe('pending');
+  });
+
+  test('a HEAD request to the event stream is no tab and does not take the handoff (SR-3)', async () => {
+    const app = await open();
+    const fired = await fireFirst(app);
+    await clickBody(app);
+    await browserOpened(app);
+
+    await app.send('/api/events', {
+      method: 'HEAD',
+      headers: { 'sec-fetch-site': 'same-origin' },
+    });
+    await settle();
+    const { sent } = await tabConnects(app);
+
+    expect(reminderIdsOpened(sent)).toEqual([fired.id]);
+  });
+
+  test('with a tab connected at the click no browser opens and a tab connecting later gets no handoff (AC 1)', async () => {
+    const app = await open();
+    const connected = await connectTab(app);
+    await fireFirst(app);
+    await connected.eventsSoFar();
+    await clickBody(app);
+
+    const { sent } = await tabConnects(app);
+
+    expect(app.notifier.browserOpens).toEqual([]);
+    expect(reminderIdsOpened(sent)).toEqual([]);
+  });
+
+  test('a later click replaces the handoff, and its 60 s count from that click (AC 3)', async () => {
+    // A nag every minute brings a second notification 60 s after the first.
+    const app = await open({ config: { ...testConfig, nagRepeatMinutes: 1 } });
+    const fired = await fireFirst(app);
+    await clickBody(app);
+    await browserOpened(app);
+    await tickAt(app, minutesAfter(firstDue, 1));
+    await settle();
+    expect(app.notifier.shown).toHaveLength(2);
+    await clickBody(app);
+    await browserOpened(app);
+
+    await app.clock.runFor(40_000);
+    const { sent } = await tabConnects(app);
+
+    expect(app.notifier.browserOpens).toHaveLength(2);
+    expect(reminderIdsOpened(sent)).toEqual([fired.id]);
   });
 });
 
@@ -1894,7 +2122,7 @@ describe('stale and dismissed notifications (GH-4 AC 13, SR-13)', () => {
     expect((await app.stored()).entries).toEqual([]);
   });
 
-  test('a body click from a closed notification opens no log form and shows no hint', async () => {
+  test('a body click from a closed notification opens no browser (GH-49)', async () => {
     const app = await open();
     const fired = await fireFirst(app);
     await app.reminders.skip(fired.id);
@@ -1902,7 +2130,7 @@ describe('stale and dismissed notifications (GH-4 AC 13, SR-13)', () => {
     app.notifier.last().finish('default');
     await outcomeHandled(app);
 
-    expect(app.notifier.noTabHints).toBe(0);
+    expect(app.notifier.browserOpens).toEqual([]);
     expect((await app.state()).warnings).toEqual([]);
   });
 });
@@ -2429,7 +2657,9 @@ describe('a notification gone without a resolution is shown again by the next na
     await fireFirst(app);
     app.notifier.last().finish('default');
     await outcomeHandled(app);
-    expect(app.notifier.noTabHints).toBe(1);
+    app.notifier.lastBrowserOpen().succeed();
+    await outcomeHandled(app);
+    expect(app.notifier.browserOpens).toHaveLength(1);
 
     await tickMinutes(app, [NAG_MINUTES]);
 

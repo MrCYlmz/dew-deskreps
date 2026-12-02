@@ -9,10 +9,10 @@ import type {
   RunProgram,
 } from '../../src/notify/programs.js';
 
-// Stands in for starting external programs (notify-send, pw-play, paplay), so
-// no test runs a real one (GH-4 AC 19). Each start is recorded with its
-// arguments and options; a program runs until the test ends it, a signal
-// ends it, or `respond` answers it at once.
+// Stands in for starting external programs (notify-send, pw-play, paplay,
+// xdg-open), so no test runs a real one (GH-4 AC 19, GH-49 AC 7). Each start
+// is recorded with its arguments and options; a program runs until the test
+// ends it, a signal ends it, or `respond` answers it at once.
 
 // How a program answers on its own, or undefined to keep it running.
 export type Respond = (
@@ -46,7 +46,7 @@ export class StartedProgram implements ProgramRun {
     return this.#ended;
   }
 
-  // A reminder notification, as opposed to the no-tab hint or a version check.
+  // A reminder notification, as opposed to a version check.
   get waits(): boolean {
     return this.args.includes('--wait');
   }
@@ -132,11 +132,16 @@ export class FakePrograms {
     return this.named('notify-send').filter(({ waits }) => waits);
   }
 
-  // The no-tab hints shown so far.
-  hints(): StartedProgram[] {
+  // notify-send runs that are neither a reminder notification nor the
+  // version check, such as the no-tab hint GH-49 removed.
+  otherNotifications(): StartedProgram[] {
     return this.named('notify-send').filter(
       ({ waits, args }) => !waits && !args.includes('--version'),
     );
+  }
+
+  browserOpens(): StartedProgram[] {
+    return this.named('xdg-open');
   }
 
   sounds(): StartedProgram[] {
