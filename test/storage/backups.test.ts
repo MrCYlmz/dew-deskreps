@@ -8,17 +8,9 @@ import {
 } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  expectTypeOf,
-  test,
-} from 'vitest';
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 import type { Repository } from '../../src/domain/ports.js';
-import { writeExtraBackup } from '../../src/storage/backups.js';
 import { openJsonStore } from '../../src/storage/json-store.js';
 import {
   dataFile,
@@ -31,14 +23,23 @@ import {
 } from '../helpers/data-file.js';
 import { FakeClock } from '../helpers/fake-clock.js';
 
-// SPEC §3.5 daily backups (G17, A46, A48) and extra backups (A13). Days are
-// local, so the times below are built from local date parts and hold in any
-// time zone. They lie away from the real date, so the day rule can only follow
-// the injected clock.
+// SPEC §3.5 daily backup (G17, A46, A48), GH-51 AC 4: one data.json.bak, no
+// rotation. Days are local, so the times below are built from local date
+// parts and hold in any time zone. They lie away from the real date, so the
+// day rule can only follow the injected clock.
 const today = new Date(2030, 5, 12, 12, 0, 0);
 const earlierToday = new Date(2030, 5, 12, 0, 30, 0);
 const yesterday = new Date(2030, 5, 11, 12, 0, 0);
 const tomorrow = new Date(2030, 5, 13, 9, 0, 0);
+
+// Files earlier versions wrote; GH-51 AC 7 leaves them alone.
+const OLD_FILES = [
+  'data.json.bak.1',
+  'data.json.bak.2',
+  'data.json.bak.7',
+  'data.json.before-migration-20250101T000000Z',
+  'data.json.invalid-20250101T000000Z',
+];
 
 let tempDir: string;
 let dataDir: string;
@@ -63,124 +64,106 @@ function addEntry(
   return { ...current, entries: [...current.entries, entry(pushUps.id)] };
 }
 
-async function writeGenerations(count: number, modified: Date): Promise<void> {
-  for (let generation = 1; generation <= count; generation++) {
-    await writeFile(
-      join(dataDir, `data.json.bak.${String(generation)}`),
-      `generation ${String(generation)}`,
-      { mode: 0o600 },
-    );
-  }
-  await utimes(join(dataDir, 'data.json.bak.1'), modified, modified);
+function backupPath(): string {
+  return join(dataDir, 'data.json.bak');
 }
 
-async function backupContents(): Promise<Record<string, string>> {
-  const contents: Record<string, string> = {};
-  for (const name of await readdir(dataDir)) {
-    if (name.startsWith('data.json.bak.')) {
-      contents[name] = await readFile(join(dataDir, name), 'utf8');
-    }
-  }
-  return contents;
+async function writeBackup(modified: Date): Promise<void> {
+  await writeFile(backupPath(), 'earlier backup', { mode: 0o600 });
+  await utimes(backupPath(), modified, modified);
+}
+
+async function backup(): Promise<string> {
+  return readFile(backupPath(), 'utf8');
 }
 
 async function currentFile(): Promise<string> {
   return readFile(join(dataDir, 'data.json'), 'utf8');
 }
 
-describe('daily backups (AC 11)', () => {
-  test('a backup from yesterday rotates: generations move up, .bak.7 is dropped, data.json becomes .bak.1', async () => {
+async function backupFiles(): Promise<string[]> {
+  return (await readdir(dataDir))
+    .filter((name) => name.startsWith('data.json.bak'))
+    .sort();
+}
+
+describe('daily backup (GH-51 AC 4)', () => {
+  test('a missing data.json.bak is taken from data.json before the write', async () => {
     await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-    await writeGenerations(7, yesterday);
     const repository = await openJsonStore({ dataDir, clock });
     const beforeWrite = await currentFile();
 
     await repository.update(addEntry);
 
-    expect(await backupContents()).toEqual({
-      'data.json.bak.1': beforeWrite,
-      'data.json.bak.2': 'generation 1',
-      'data.json.bak.3': 'generation 2',
-      'data.json.bak.4': 'generation 3',
-      'data.json.bak.5': 'generation 4',
-      'data.json.bak.6': 'generation 5',
-      'data.json.bak.7': 'generation 6',
-    });
+    expect(await backupFiles()).toEqual(['data.json.bak']);
+    expect(await backup()).toBe(beforeWrite);
   });
 
-  test('a backup from late yesterday rotates just after local midnight', async () => {
+  test('a backup from yesterday is replaced by data.json as it was before the write', async () => {
+    await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
+    await writeBackup(yesterday);
+    const repository = await openJsonStore({ dataDir, clock });
+    const beforeWrite = await currentFile();
+
+    await repository.update(addEntry);
+
+    expect(await backupFiles()).toEqual(['data.json.bak']);
+    expect(await backup()).toBe(beforeWrite);
+  });
+
+  test('a backup from late yesterday is replaced just after local midnight', async () => {
     clock.set(new Date(2030, 5, 12, 0, 1, 0));
     await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-    await writeGenerations(1, new Date(2030, 5, 11, 23, 59, 0));
-    const repository = await openJsonStore({ dataDir, clock });
-
-    await repository.update(addEntry);
-
-    expect(await backupContents()).toHaveProperty(
-      'data.json.bak.2',
-      'generation 1',
-    );
-  });
-
-  test('a missing .bak.1 is taken from data.json without moving anything else', async () => {
-    await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
+    await writeBackup(new Date(2030, 5, 11, 23, 59, 0));
     const repository = await openJsonStore({ dataDir, clock });
     const beforeWrite = await currentFile();
 
     await repository.update(addEntry);
 
-    expect(await backupContents()).toEqual({ 'data.json.bak.1': beforeWrite });
+    expect(await backup()).toBe(beforeWrite);
   });
 
-  test('a backup from earlier today rotates nothing', async () => {
+  test('a backup from earlier today is kept as it is', async () => {
     await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-    await writeGenerations(3, earlierToday);
+    await writeBackup(earlierToday);
     const repository = await openJsonStore({ dataDir, clock });
 
     await repository.update(addEntry);
 
-    expect(await backupContents()).toEqual({
-      'data.json.bak.1': 'generation 1',
-      'data.json.bak.2': 'generation 2',
-      'data.json.bak.3': 'generation 3',
-    });
+    expect(await backup()).toBe('earlier backup');
   });
 
-  test('a backup dated on a later day than today (clock set back) rotates', async () => {
+  test('a backup dated on a later day than today (clock set back) is replaced', async () => {
     await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-    await writeGenerations(2, tomorrow);
+    await writeBackup(tomorrow);
     const repository = await openJsonStore({ dataDir, clock });
     const beforeWrite = await currentFile();
 
     await repository.update(addEntry);
 
-    expect(await backupContents()).toEqual({
-      'data.json.bak.1': beforeWrite,
-      'data.json.bak.2': 'generation 1',
-      'data.json.bak.3': 'generation 2',
-    });
+    expect(await backup()).toBe(beforeWrite);
   });
 
-  test('several writes and restarts in one day rotate only once', async () => {
+  test('several writes and restarts in one day take the backup only once', async () => {
     clock.set(new Date(2030, 5, 12, 9, 0, 0));
     await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-    await writeGenerations(1, yesterday);
+    await writeBackup(yesterday);
     const morning = await openJsonStore({ dataDir, clock });
+    const beforeFirstWrite = await currentFile();
     await morning.update(addEntry);
-    const afterFirstWrite = await backupContents();
     await morning.update(addEntry);
 
     clock.set(new Date(2030, 5, 12, 15, 0, 0));
     const afternoon = await openJsonStore({ dataDir, clock });
     await afternoon.update(addEntry);
 
-    expect(await backupContents()).toEqual(afterFirstWrite);
+    expect(await backup()).toBe(beforeFirstWrite);
   });
 
-  test('the first-run seed write rotates nothing; the next write takes the first backup', async () => {
+  test('the first-run seed write takes no backup; the next write takes the first one', async () => {
     const repository = await openJsonStore({ dataDir, clock });
 
-    expect(await backupContents()).toEqual({});
+    expect(await backupFiles()).toEqual([]);
     const seeded = await currentFile();
 
     await repository.update((current) => ({
@@ -188,103 +171,83 @@ describe('daily backups (AC 11)', () => {
       exercises: current.exercises.map((seed) => ({ ...seed, favorite: true })),
     }));
 
-    expect(await backupContents()).toEqual({ 'data.json.bak.1': seeded });
+    expect(await backupFiles()).toEqual(['data.json.bak']);
+    expect(await backup()).toBe(seeded);
   });
 
-  test('backups are written with mode 0600', async () => {
+  test('the backup is written with mode 0600', async () => {
     await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-    await writeGenerations(2, yesterday);
     const repository = await openJsonStore({ dataDir, clock });
 
     await repository.update(addEntry);
 
-    expect(await modeOf(join(dataDir, 'data.json.bak.1'))).toBe(0o600);
-    expect(await modeOf(join(dataDir, 'data.json.bak.2'))).toBe(0o600);
+    expect(await modeOf(backupPath())).toBe(0o600);
   });
+
+  test('the backup leaves no temp file behind', async () => {
+    await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
+    await writeBackup(yesterday);
+    const repository = await openJsonStore({ dataDir, clock });
+
+    await repository.update(addEntry);
+
+    expect(
+      (await readdir(dataDir)).filter((name) => name.includes('.tmp')),
+    ).toEqual([]);
+  });
+
+  test('there is no rotation: files from earlier versions are neither moved, changed nor added to', async () => {
+    await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
+    for (const name of OLD_FILES) {
+      await writeFile(join(dataDir, name), name, { mode: 0o600 });
+      await utimes(join(dataDir, name), yesterday, yesterday);
+    }
+    const repository = await openJsonStore({ dataDir, clock });
+    const beforeWrite = await currentFile();
+
+    await repository.update(addEntry);
+
+    expect((await readdir(dataDir)).sort()).toEqual(
+      ['data.json', 'data.json.bak', ...OLD_FILES].sort(),
+    );
+    for (const name of OLD_FILES) {
+      expect(await readFile(join(dataDir, name), 'utf8')).toBe(name);
+    }
+    expect(await backup()).toBe(beforeWrite);
+  });
+
   test.skipIf(process.getuid?.() === 0)(
-    'two failed writes in a row lose no backup generation',
+    'a failed copy leaves the old data.json.bak and data.json as they were (A48)',
     async () => {
       await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-      await writeGenerations(7, yesterday);
+      await writeBackup(yesterday);
       const repository = await openJsonStore({ dataDir, clock });
-      const generations = await backupContents();
-      // An unreadable data.json makes the copy to .bak.1 fail.
+      const beforeWrite = await currentFile();
+      // An unreadable data.json makes the copy to data.json.bak fail.
       await chmod(join(dataDir, 'data.json'), 0o000);
 
       await repository.update(addEntry).catch(() => undefined);
-      await chmod(join(dataDir, 'data.json'), 0o000);
-      await repository.update(addEntry).catch(() => undefined);
+      await chmod(join(dataDir, 'data.json'), 0o600);
 
-      expect(await backupContents()).toEqual(generations);
+      expect(await backup()).toBe('earlier backup');
+      expect(await currentFile()).toBe(beforeWrite);
     },
   );
 
   test.skipIf(process.getuid?.() === 0)(
-    'after failed writes the next write rotates every generation once',
+    'after a failed copy the next write takes the backup',
     async () => {
       await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-      await writeGenerations(7, yesterday);
+      await writeBackup(yesterday);
       const repository = await openJsonStore({ dataDir, clock });
       const beforeWrites = await currentFile();
-      await chmod(join(dataDir, 'data.json'), 0o000);
-      await repository.update(addEntry).catch(() => undefined);
       await chmod(join(dataDir, 'data.json'), 0o000);
       await repository.update(addEntry).catch(() => undefined);
       await chmod(join(dataDir, 'data.json'), 0o600);
 
       await repository.update(addEntry);
 
-      expect(await backupContents()).toEqual({
-        'data.json.bak.1': beforeWrites,
-        'data.json.bak.2': 'generation 1',
-        'data.json.bak.3': 'generation 2',
-        'data.json.bak.4': 'generation 3',
-        'data.json.bak.5': 'generation 4',
-        'data.json.bak.6': 'generation 5',
-        'data.json.bak.7': 'generation 6',
-      });
+      expect(await backup()).toBe(beforeWrites);
     },
   );
-});
-
-describe('extra backups (A13)', () => {
-  test('a rotation never deletes a before-migration backup', async () => {
-    await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-    await writeGenerations(7, yesterday);
-    const extra = 'data.json.before-migration-20250101T000000Z';
-    await writeFile(join(dataDir, extra), extra, { mode: 0o600 });
-    const repository = await openJsonStore({ dataDir, clock });
-
-    await repository.update(addEntry);
-
-    expect(await readFile(join(dataDir, extra), 'utf8')).toBe(extra);
-  });
-
-  test('the extra backup helper copies data.json to data.json.before-migration-<ts> with mode 0600', async () => {
-    await writeDataFile(dataDir, dataFile({ exercises: [pushUps] }));
-    const original = await currentFile();
-
-    const written = await writeExtraBackup(
-      dataDir,
-      'before-migration',
-      new Date('2026-11-20T09:15:30.000Z'),
-    );
-
-    const expected = join(
-      dataDir,
-      'data.json.before-migration-20261120T091530Z',
-    );
-    expect(written).toBe(expected);
-    expect(await readFile(expected, 'utf8')).toBe(original);
-    expect(await modeOf(expected)).toBe(0o600);
-    expect(await currentFile()).toBe(original);
-  });
-
-  // GH-27 AC 12: the before-import backup is retired with FR-26; checked by
-  // npm run typecheck.
-  test('the migration backup is the only extra backup kind', () => {
-    expectTypeOf(writeExtraBackup)
-      .parameter(1)
-      .toEqualTypeOf<'before-migration'>();
-  });
 });

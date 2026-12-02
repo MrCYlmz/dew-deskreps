@@ -122,7 +122,14 @@ test('the home folder is read-only: ProtectHome=read-only (SR-28)', async () => 
   expect(serviceValue(await readUnit(), 'ProtectHome')).toBe('read-only');
 });
 
-test('only the data, config and state directories of SPEC §2 and the runtime directory are writable (SR-28)', async () => {
+// GH-51 (SPEC §2, SR-28): no config file and no lock file, so only the data
+// and state directories are writable or created.
+const DESKREPS_DIRECTORIES = [
+  '%h/.local/share/deskreps',
+  '%h/.local/state/deskreps',
+].toSorted();
+
+test('only the data and state directories of SPEC §2 are writable (SR-28)', async () => {
   const unit = await readUnit();
   // An empty assignment clears the list; a `-` prefix only makes an entry optional.
   const writable: string[] = [];
@@ -132,14 +139,14 @@ test('only the data, config and state directories of SPEC §2 and the runtime di
     if (value === '') writable.length = 0;
     else writable.push(...value.split(/\s+/).map((p) => p.replace(/^-/, '')));
   }
-  expect(writable.toSorted()).toEqual(
-    [
-      '%h/.config/deskreps',
-      '%h/.local/share/deskreps',
-      '%h/.local/state/deskreps',
-      '%t',
-    ].toSorted(),
-  );
+  expect(writable.toSorted()).toEqual(DESKREPS_DIRECTORIES);
+});
+
+test('before the start only the data and state directories are created (SPEC §2)', async () => {
+  const created = keysAnywhere(await readUnit(), 'ExecStartPre')
+    .flatMap(({ value }) => value.split(/\s+/))
+    .filter((word) => word.startsWith('%h/'));
+  expect(created.toSorted()).toEqual(DESKREPS_DIRECTORIES);
 });
 
 test('V8 keeps its executable memory: no MemoryDenyWriteExecute (SR-28)', async () => {
