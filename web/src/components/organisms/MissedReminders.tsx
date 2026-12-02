@@ -16,6 +16,7 @@ export interface MissedReminderItem {
   error: string | null;
   onDone: () => void;
   onSkip: (request: SkipRequest) => void;
+  onLogOther: () => void;
 }
 
 interface MissedRemindersProps {
@@ -95,7 +96,8 @@ function MissedItem({ reminder, skipReasons, onFocusIn }: MissedItemProps) {
     }
   }, [askingWhy]);
 
-  const { time, suggestion, busy, error, onDone, onSkip } = reminder;
+  const { time, suggestion, busy, error, onDone, onSkip, onLogOther } =
+    reminder;
 
   // A failed skip closes the picker, so its error shows by the buttons, and
   // focus goes to Skip next to it. A layout effect, so the picker never shows
@@ -143,6 +145,9 @@ function MissedItem({ reminder, skipReasons, onFocusIn }: MissedItemProps) {
             }}
           >
             Skip
+          </Button>
+          <Button label={`Log other…, ${time} reminder`} onClick={onLogOther}>
+            Log other…
           </Button>
         </div>
       )}

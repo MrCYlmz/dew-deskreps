@@ -3,16 +3,31 @@ import type {
   ChangedEvent,
   Config,
   Exercise,
+  NewEntry,
   PauseRequest,
   Reminder,
   SkipRequest,
   StateResponse,
 } from '../../../../src/api/contract';
 import { ApiError, type ApiClient } from '../../api/client';
+import type { ShownLogFailure } from '../../components/organisms/LogForm';
+import type { LogPlaceFocusRequest } from '../../components/organisms/LogPlace';
 import { actionErrorText, type ActionName } from '../../logic/actionError';
 import { formatClockTime } from '../../logic/formatClockTime';
 import { formatDueTime } from '../../logic/formatDueTime';
 import { localDate } from '../../logic/localDate';
+import {
+  RESOLVED_BEFORE_OPENING_NOTICE,
+  clockValue,
+  closedElsewhereNotice,
+  fireTimeToday,
+  logConfirmation,
+  logFormPrefill,
+  notOpenOfferText,
+  placeLogFailure,
+  type LogFormValues,
+  type LogTimeRule,
+} from '../../logic/logForm';
 import { isSameState } from '../../logic/sameState';
 import { usableSuggestionText } from '../../logic/suggestion';
 
@@ -29,6 +44,30 @@ export interface ActionStatus {
 export interface Announcement {
   id: number;
   text: string;
+}
+
+// An openLogForm event, for the view to open the form once it is ready.
+export interface LogFormRequest {
+  // A new id for each event, even for the same reminder.
+  id: number;
+  reminderId: string;
+}
+
+// The one log form open in the view (GH-23 UI draft §3).
+export interface LogFormStatus {
+  // A new id for each form opened for a new target.
+  id: number;
+  // The reminder the form logs for; null for a manual form, and once the
+  // form offers to log without it (AC 6).
+  reminder: Reminder | null;
+  withoutReminder: boolean;
+  openedBy: 'button' | 'event';
+  initialValues: LogFormValues;
+  rule: LogTimeRule;
+  // A new value moves focus to the form again.
+  focusRequest: number;
+  busy: boolean;
+  failure: ShownLogFailure | null;
 }
 
 export interface TodayReady {
@@ -50,6 +89,16 @@ export interface TodayReady {
   onSkipMissed: (reminder: Reminder, request: SkipRequest) => void;
   onPause: (request: PauseRequest) => void;
   onResume: () => void;
+  logForm: LogFormStatus | null;
+  // The confirmation or notice line under the Log button.
+  logStatus: string | null;
+  logFocus: LogPlaceFocusRequest | null;
+  // Set while a form the openLogForm event opened waits in a hidden tab.
+  logFormMarker: boolean;
+  // Null opens a manual form.
+  onOpenLog: (reminder: Reminder | null) => void;
+  onLogSubmit: (entry: NewEntry, exercise: Exercise) => void;
+  onLogCancel: () => void;
 }
 
 export type TodayViewModel =
@@ -75,7 +124,11 @@ function clearErrors(
   );
 }
 
-export function useToday(api: ApiClient): TodayViewModel {
+export function useToday(
+  api: ApiClient,
+  logFormRequest: LogFormRequest | null,
+  onLogFormRequestTaken: (requestId: number) => void,
+): TodayViewModel {
   const [state, setState] = useState<StateResponse>();
   const [exercises, setExercises] = useState<readonly Exercise[]>();
   const [config, setConfig] = useState<Config>();
@@ -89,6 +142,10 @@ export function useToday(api: ApiClient): TodayViewModel {
   const [streamClosed, setStreamClosed] = useState(false);
   const [announcement, setAnnouncement] = useState<Announcement | null>(null);
   const [actions, setActions] = useState<Record<string, ActionStatus>>({});
+  const [logForm, setLogForm] = useState<LogFormStatus | null>(null);
+  const [logStatus, setLogStatus] = useState<string | null>(null);
+  const [logFocus, setLogFocus] = useState<LogPlaceFocusRequest | null>(null);
+  const [logFormMarker, setLogFormMarker] = useState(false);
 
   const mounted = useRef(true);
   // Only the newest request of each kind may land, so a slow old answer never
@@ -103,6 +160,14 @@ export function useToday(api: ApiClient): TodayViewModel {
   const inFlight = useRef(new Set<string>());
   const announcements = useRef(0);
   const shownState = useRef<StateResponse | null>(null);
+  const shownExercises = useRef<readonly Exercise[]>([]);
+  const shownMissed = useRef<readonly Reminder[]>([]);
+  // Missed-list requests under way: the close-from-elsewhere check waits for
+  // them, since a reminder that turned missed shows only there (gap 1).
+  const missedInFlight = useRef(0);
+  const openLog = useRef<LogFormStatus | null>(null);
+  const logIds = useRef(0);
+  const nextLogId = () => ++logIds.current;
 
   function load<Value>(
     resource: Resource,
@@ -126,16 +191,21 @@ export function useToday(api: ApiClient): TodayViewModel {
   }
 
   function loadMissed(): void {
+    missedInFlight.current += 1;
     void load(
       'reminders',
       () => api.getMissedReminders(shownDate.current),
       (response) => {
+        shownMissed.current = response.reminders;
         setMissed(response.reminders);
         setActions((current) =>
           clearErrors(current, (key) => key.startsWith('missed:')),
         );
       },
-    );
+    ).finally(() => {
+      missedInFlight.current -= 1;
+      closeIfResolvedElsewhere();
+    });
   }
 
   function refetch(kind: ChangedEvent['kind']): void {
@@ -148,6 +218,7 @@ export function useToday(api: ApiClient): TodayViewModel {
           'exercises',
           () => api.getExercises(),
           (response) => {
+            shownExercises.current = response.exercises;
             setExercises(response.exercises);
           },
         );
@@ -180,6 +251,7 @@ export function useToday(api: ApiClient): TodayViewModel {
       shownDate.current = today;
       loadMissed();
     }
+    closeIfResolvedElsewhere();
   }
 
   // The API client is fixed for the page's lifetime, so the view loads and
@@ -204,6 +276,9 @@ export function useToday(api: ApiClient): TodayViewModel {
         refetch('exercises');
         refetch('config');
       },
+      // The app hands the event over as `logFormRequest`, also when it
+      // arrives on another view (UI draft Q15).
+      onOpenLogForm: () => undefined,
     });
     void loadState();
     refetch('exercises');
@@ -214,6 +289,172 @@ export function useToday(api: ApiClient): TodayViewModel {
       unsubscribe();
     };
   }, []);
+
+  useEffect(() => {
+    const clearMarker = () => {
+      if (document.visibilityState === 'visible') setLogFormMarker(false);
+    };
+    document.addEventListener('visibilitychange', clearMarker);
+    return () => {
+      document.removeEventListener('visibilitychange', clearMarker);
+    };
+  }, []);
+
+  const loaded = !!state && !!exercises && !!config && !!missed;
+  useEffect(() => {
+    if (!logFormRequest || !loaded) return;
+    onLogFormRequestTaken(logFormRequest.id);
+    const reminder = [
+      shownState.current?.openReminder,
+      ...shownMissed.current,
+    ].find((shown) => shown?.id === logFormRequest.reminderId);
+    if (reminder) {
+      openLogForm(reminder, 'event');
+    } else {
+      setLogStatus(RESOLVED_BEFORE_OPENING_NOTICE);
+      announce(RESOLVED_BEFORE_OPENING_NOTICE);
+    }
+  }, [logFormRequest, loaded]);
+
+  function showLogForm(next: LogFormStatus | null): void {
+    openLog.current = next;
+    setLogForm(next);
+  }
+
+  // Changes the form only while it is still the one `formId` names.
+  function updateLogForm(
+    formId: number,
+    change: (form: LogFormStatus) => LogFormStatus,
+  ): void {
+    const form = openLog.current;
+    if (form?.id === formId) showLogForm(change(form));
+  }
+
+  function closeLogForm(
+    status: string | null,
+    focusTarget: LogPlaceFocusRequest['target'],
+  ): void {
+    showLogForm(null);
+    setLogFormMarker(false);
+    setLogStatus(status);
+    if (status) announce(status);
+    setLogFocus({ id: nextLogId(), target: focusTarget });
+  }
+
+  // At most one form per tab: the same reminder keeps the form and its
+  // input, any other target replaces it (AC 1, UI draft Q3).
+  function openLogForm(
+    reminder: Reminder | null,
+    openedBy: LogFormStatus['openedBy'],
+  ): void {
+    if (openedBy === 'event' && document.visibilityState === 'hidden') {
+      setLogFormMarker(true);
+    }
+    const form = openLog.current;
+    if (form && reminder && form.reminder?.id === reminder.id) {
+      showLogForm({ ...form, focusRequest: nextLogId() });
+      return;
+    }
+    const now = new Date();
+    showLogForm({
+      id: nextLogId(),
+      reminder,
+      withoutReminder: false,
+      openedBy,
+      initialValues: logFormPrefill(
+        reminder ? reminder.suggestion : shownState.current?.suggestion,
+        shownExercises.current,
+        now,
+      ),
+      rule: {
+        openedTime: clockValue(now),
+        fireTime: reminder && fireTimeToday(reminder, now),
+      },
+      focusRequest: nextLogId(),
+      busy: false,
+      failure: null,
+    });
+    setLogStatus(null);
+  }
+
+  // A form for a reminder closes once the reminder is neither open nor among
+  // today's missed ones; it waits while its own log or a missed-list refetch
+  // is under way, so their answers decide first (AC 7, UI draft Q4).
+  function closeIfResolvedElsewhere(): void {
+    const form = openLog.current;
+    if (!mounted.current || !form?.reminder || form.busy) return;
+    if (missedInFlight.current > 0) return;
+    const { id } = form.reminder;
+    const stillOpen =
+      shownState.current?.openReminder?.id === id ||
+      shownMissed.current.some((reminder) => reminder.id === id);
+    if (!stillOpen) {
+      closeLogForm(closedElsewhereNotice(form.reminder), 'log-button');
+    }
+  }
+
+  function submitLog(entry: NewEntry, exercise: Exercise): void {
+    const form = openLog.current;
+    if (!form || form.busy) return;
+    const { id: formId, reminder } = form;
+    showLogForm({ ...form, busy: true, failure: null });
+    api
+      .logEntries({
+        entries: [entry],
+        ...(reminder ? { reminderId: reminder.id } : {}),
+      })
+      .then(
+        (response) => {
+          if (!mounted.current) return;
+          const confirmation = logConfirmation({
+            exercise,
+            entry,
+            formReminder: reminder,
+            resolved: response.reminder,
+          });
+          if (openLog.current?.id === formId) {
+            closeLogForm(confirmation, 'log-button');
+          } else {
+            announce(confirmation);
+          }
+          void loadState();
+          loadMissed();
+        },
+        (error: unknown) => {
+          if (!(error instanceof ApiError)) {
+            updateLogForm(formId, (current) => ({ ...current, busy: false }));
+            throw error;
+          }
+          if (!mounted.current) return;
+          const { failure } = error;
+          if (
+            reminder &&
+            failure.kind === 'daemon' &&
+            failure.code === 'reminder_not_open'
+          ) {
+            updateLogForm(formId, (current) => ({
+              ...current,
+              reminder: null,
+              withoutReminder: true,
+              rule: { ...current.rule, fireTime: null },
+              busy: false,
+              failure: {
+                id: nextLogId(),
+                field: null,
+                text: notOpenOfferText(reminder, failure.message),
+              },
+            }));
+            return;
+          }
+          updateLogForm(formId, (current) => ({
+            ...current,
+            busy: false,
+            failure: { id: nextLogId(), ...placeLogFailure(failure) },
+          }));
+          closeIfResolvedElsewhere();
+        },
+      );
+  }
 
   function announce(text: string): void {
     announcements.current += 1;
@@ -361,6 +602,19 @@ export function useToday(api: ApiClient): TodayViewModel {
         () => api.resume(),
         () => 'Resumed.',
       );
+    },
+    logForm,
+    logStatus,
+    logFocus,
+    logFormMarker,
+    onOpenLog(reminder) {
+      openLogForm(reminder, 'button');
+    },
+    onLogSubmit: submitLog,
+    onLogCancel() {
+      if (openLog.current && !openLog.current.busy) {
+        closeLogForm(null, 'opener');
+      }
     },
   };
 }

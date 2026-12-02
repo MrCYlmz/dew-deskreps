@@ -5,8 +5,10 @@ import {
   DoneResponseSchema,
   ErrorBodySchema,
   ExercisesResponseSchema,
+  OpenLogFormEventSchema,
   PatchExerciseResponseSchema,
   PauseResponseSchema,
+  PostEntriesResponseSchema,
   PostExerciseResponseSchema,
   RemindersResponseSchema,
   SkipResponseSchema,
@@ -22,6 +24,8 @@ import {
   type PatchExerciseResponse,
   type PauseRequest,
   type PauseResponse,
+  type PostEntriesRequest,
+  type PostEntriesResponse,
   type PostExerciseRequest,
   type PostExerciseResponse,
   type RemindersResponse,
@@ -56,6 +60,9 @@ export interface EventHandlers {
   onClosed(): void;
   // The stream opened again after EventSource lost it and retried on its own.
   onReconnected(): void;
+  // A notification's body was clicked: every tab opens the log form for that
+  // reminder (FR-9).
+  onOpenLogForm(reminderId: string): void;
 }
 
 export interface ApiClient {
@@ -73,6 +80,7 @@ export interface ApiClient {
     exerciseId: string,
     request: PatchExerciseRequest,
   ): Promise<PatchExerciseResponse>;
+  logEntries(request: PostEntriesRequest): Promise<PostEntriesResponse>;
   pause(request: PauseRequest): Promise<PauseResponse>;
   resume(): Promise<void>;
   // Opens the one EventSource; the returned function closes it.
@@ -187,6 +195,8 @@ export function createApiClient(): ApiClient {
         exerciseRequest,
         'PATCH',
       ),
+    logEntries: (entriesRequest) =>
+      request(PostEntriesResponseSchema, '/api/entries', entriesRequest),
     pause: (pauseRequest) =>
       request(PauseResponseSchema, '/api/pause', pauseRequest),
     async resume() {
@@ -203,6 +213,10 @@ export function createApiClient(): ApiClient {
       source.addEventListener('changed', (event: MessageEvent<string>) => {
         const changed = parseEvent(ChangedEventSchema, event);
         if (changed) handlers.onChanged(changed.kind);
+      });
+      source.addEventListener('openLogForm', (event: MessageEvent<string>) => {
+        const opened = parseEvent(OpenLogFormEventSchema, event);
+        if (opened) handlers.onOpenLogForm(opened.reminderId);
       });
       // A retry before the first open is still the first connection.
       let stream: 'connecting' | 'open' | 'lost' = 'connecting';

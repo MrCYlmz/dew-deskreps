@@ -17,7 +17,7 @@ import {
 import { Alert } from '../atoms/Alert';
 import { Button } from '../atoms/Button';
 import { CheckboxField } from '../molecules/CheckboxField';
-import { Field } from '../molecules/Field';
+import { Field, type FieldOption } from '../molecules/Field';
 
 export interface ShownFormFailure {
   // A new id shows the failure again, even with the same text.
@@ -41,6 +41,9 @@ interface ExerciseFormProps {
 }
 
 const INVALID_FIELD = '[aria-invalid="true"]';
+
+// Units and categories show as the API names them.
+const asOption = (name: string): FieldOption => ({ value: name, label: name });
 
 // The add and edit form (UI draft §3.3, §3.4). It keeps what the user typed
 // and every error it shows until the user acts again, whatever the list
@@ -156,7 +159,7 @@ export function ExerciseForm({
           <Field
             label="Unit"
             type="text"
-            options={units}
+            options={units.map(asOption)}
             value={values.unit}
             error={errors.unit}
             onInput={(typed) => {
@@ -177,7 +180,7 @@ export function ExerciseForm({
         <Field
           label="Category"
           type="text"
-          options={categories}
+          options={categories.map(asOption)}
           value={values.category}
           error={errors.category}
           onInput={(typed) => {
