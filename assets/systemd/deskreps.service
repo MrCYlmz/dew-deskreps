@@ -12,14 +12,13 @@ PartOf=graphical-session.target
 Type=exec
 # ProtectHome=read-only keeps the daemon from creating its own directories on
 # a first run, so they are created outside the sandbox (+) first.
-ExecStartPre=+mkdir -p -m 0700 %h/.local/share/deskreps %h/.config/deskreps %h/.local/state/deskreps
+ExecStartPre=+mkdir -p -m 0700 %h/.local/share/deskreps %h/.local/state/deskreps
 ExecStart=@NODE@ @APP_DIR@/dist/daemon/main.js
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-# %t is $XDG_RUNTIME_DIR, where the lock file lies.
-ReadWritePaths=%h/.local/share/deskreps %h/.config/deskreps %h/.local/state/deskreps %t
+ReadWritePaths=%h/.local/share/deskreps %h/.local/state/deskreps
 # SIGTERM to the daemon only: it closes its own notify-send children (SIGINT)
 # and finishes pending writes, within 5 s each.
 KillMode=mixed
