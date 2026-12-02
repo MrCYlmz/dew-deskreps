@@ -1,14 +1,17 @@
 import type { EventEmitter } from 'node:events';
 
 import { createEventHub, type EventHub } from '../api/sse.js';
-import { CHILD_STOP_WAIT_MS, STOP_WRITE_WAIT_MS } from '../config.js';
+import {
+  CHILD_STOP_WAIT_MS,
+  STOP_WRITE_WAIT_MS,
+  type Config,
+} from '../config.js';
 import { escapeControlCharacters } from '../domain/issues.js';
 import type { Clock, Logger, Repository } from '../domain/ports.js';
 import { createNotifier } from '../notify/notifier.js';
 import { groupPrograms, type RunProgram } from '../notify/programs.js';
 import { createSoundPlayer } from '../notify/sound.js';
 import { lookUpTools } from '../notify/tools.js';
-import { loadConfig, saveConfig } from '../storage/config-store.js';
 import { LoadRefusedError } from '../storage/errors.js';
 import {
   claimDirectory,
@@ -17,7 +20,6 @@ import {
 } from '../storage/files.js';
 import { openJsonStore } from '../storage/json-store.js';
 import { bindDaemon, type BoundDaemon } from './daemon.js';
-import { releaseLock, takeLock } from './lock.js';
 import { createReminderService } from './reminder-service.js';
 import { startScheduler } from './scheduler.js';
 
@@ -26,24 +28,21 @@ const PRIVATE_UMASK = 0o077;
 
 // What the daemon needs of the Node process; tests pass a fake one.
 export interface DaemonProcess extends Pick<EventEmitter, 'on' | 'off'> {
-  pid: number;
   umask(mask: number): number;
   stderr: { write(text: string): boolean };
 }
 
 export interface RunPaths {
-  configDir: string;
   dataDir: string;
   stateDir: string;
-  lockFile: string;
-  // The /proc to read for the lock's staleness check.
-  procDir: string;
   // Built UI (web/dist/).
   staticRoot?: string;
 }
 
 export interface RunOptions {
   paths: RunPaths;
+  // SPEC §3.2: the constants of src/config.ts; tests pass their own.
+  config: Config;
   clock: Clock;
   logger: Logger;
   process: DaemonProcess;
@@ -87,6 +86,7 @@ export function runDaemon(options: RunOptions): DaemonRun {
 async function run(
   {
     paths,
+    config,
     clock,
     logger,
     process: daemonProcess,
@@ -124,10 +124,6 @@ async function run(
     daemonProcess.stderr.write(`${line}\n`);
     logger.error(line);
   };
-  const release = () =>
-    releaseLock(paths.lockFile, daemonProcess.pid).catch((error: unknown) => {
-      logger.warn(`removing the lock file failed: ${messageOf(error)}`);
-    });
 
   // No child program outlives the daemon (SPEC §5 lifecycle).
   const programs = groupPrograms(toolOptions.run);
@@ -143,7 +139,7 @@ async function run(
   }
 
   // What a failed start must undo.
-  const taken: { lock: boolean; daemon?: BoundDaemon } = { lock: false };
+  const taken: { daemon?: BoundDaemon } = {};
 
   // Checked here, so a dev run before a build gets one line in the log, not
   // the static handler's console warning.
@@ -159,19 +155,12 @@ async function run(
   }
 
   // SPEC §3.5 startup order (A47): nothing in the data folder is written
-  // before the bind.
+  // before the bind, which alone stops a second daemon (SR-7).
   async function start(): Promise<Started> {
     daemonProcess.umask(PRIVATE_UMASK);
-    for (const directory of [paths.configDir, paths.dataDir, paths.stateDir]) {
+    for (const directory of [paths.dataDir, paths.stateDir]) {
       await claimDirectory(directory);
     }
-    const { config, missing } = await loadConfig(paths.configDir);
-    await takeLock({
-      lockFile: paths.lockFile,
-      pid: daemonProcess.pid,
-      procDir: paths.procDir,
-    });
-    taken.lock = true;
 
     const staticRoot = await builtUi(paths.staticRoot);
     const port = listenPort ?? config.port;
@@ -186,7 +175,7 @@ async function run(
     } catch (error) {
       if (isErrorCode(error, 'EADDRINUSE')) {
         throw new LoadRefusedError(
-          `port ${String(port)} is in use; stop the other program or change port in config.json`,
+          `port ${String(port)} is in use; stop the other program`,
         );
       }
       throw error;
@@ -194,7 +183,6 @@ async function run(
     taken.daemon = daemon;
     reportBound(daemon.port);
 
-    if (missing) await saveConfig(paths.configDir, config);
     const repository = await openJsonStore({ dataDir: paths.dataDir, clock });
     const tools = await lookUpTools({
       path: toolOptions.path,
@@ -266,7 +254,6 @@ async function run(
       await taken.daemon.stop().catch(() => undefined);
     }
     await endPrograms();
-    if (taken.lock) await release();
     removeListeners();
     return 1;
   }
@@ -299,7 +286,6 @@ async function run(
   // The open notification closes with its notify-send (SPEC §5).
   await endPrograms();
   await closed;
-  await release();
   removeListeners();
   return code;
 

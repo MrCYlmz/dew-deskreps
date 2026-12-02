@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, readdir, readFile, rename, rm } from 'node:fs/promises';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { z } from 'zod';
 
-import { SET_ASIDE_INVALID_FILES } from '../config.js';
 import type { Clock, Repository } from '../domain/ports.js';
 import {
   DATA_SCHEMA_VERSION,
@@ -15,23 +14,20 @@ import {
   type DataFile,
   type Exercise,
 } from '../domain/types.js';
-import { DATA_FILE, rotateDailyBackups, writeExtraBackup } from './backups.js';
+import { BACKUP_FILE, DATA_FILE, takeDailyBackup } from './backups.js';
 import { LoadRefusedError, StorageError } from './errors.js';
 import {
   PRIVATE_FILE_MODE,
   claimDirectory,
   claimPrivate,
-  fileStamp,
   isErrorCode,
   writeFileAtomic,
 } from './files.js';
 import { issuePath, plainIssueMessage } from '../domain/issues.js';
-import { MIGRATIONS, type Migration } from './migrations.js';
 
 export interface JsonStoreOptions {
   dataDir: string;
   clock: Clock;
-  migrations?: readonly Migration[];
 }
 
 // SPEC §3.1 seed exercises, written on a true first run only.
@@ -46,31 +42,13 @@ const SEED_EXERCISES: Pick<
   { name: 'Dips', unit: 'reps', category: 'push', defaultTarget: 10 },
 ];
 
-// Any of these means the user had data here: a missing data.json is then
-// never a first run (§3.5).
-const LEFTOVER_FILE = new RegExp(
-  `^${escapeDots(DATA_FILE)}\\.(bak\\.\\d+|before-migration-.*|invalid-.*)$`,
-);
-const SET_ASIDE_FILE = new RegExp(
-  `^${escapeDots(DATA_FILE)}\\.invalid-\\d{8}T\\d{6}Z(-\\d+)?$`,
-);
-
-function escapeDots(name: string): string {
-  return name.replaceAll('.', '\\.');
-}
-
 export async function openJsonStore({
   dataDir,
   clock,
-  migrations = MIGRATIONS,
 }: JsonStoreOptions): Promise<Repository> {
   try {
     await claimDataDirectory(dataDir);
-    return createRepository(
-      dataDir,
-      clock,
-      await loadDataFile(dataDir, clock, migrations),
-    );
+    return createRepository(dataDir, clock, await loadDataFile(dataDir, clock));
   } catch (error) {
     if (error instanceof LoadRefusedError) throw error;
     if (error instanceof Error && 'code' in error) {
@@ -84,24 +62,22 @@ export async function openJsonStore({
 }
 
 // SR-14: creates a missing folder, refuses one owned by another user and
-// tightens looser modes on the folder and the daemon's own files in it. A
-// symlink in the folder is not the daemon's file: chmod would change its
-// target.
+// tightens looser modes on the folder, data.json and data.json.bak. Files of
+// earlier versions are never touched (SPEC §2). A symlink is not the daemon's
+// file: chmod would change its target.
 async function claimDataDirectory(dataDir: string): Promise<void> {
   await claimDirectory(dataDir);
   for (const name of await readdir(dataDir)) {
-    if (!name.startsWith(DATA_FILE)) continue;
+    if (name !== DATA_FILE && name !== BACKUP_FILE) continue;
     const path = join(dataDir, name);
     const stats = await lstat(path);
     if (stats.isFile()) await claimPrivate(path, stats, PRIVATE_FILE_MODE);
   }
 }
 
-async function loadDataFile(
-  dataDir: string,
-  clock: Clock,
-  migrations: readonly Migration[],
-): Promise<DataFile> {
+// SPEC §3.5 loading: a file the daemon cannot use refuses the start and is
+// left untouched (A12).
+async function loadDataFile(dataDir: string, clock: Clock): Promise<DataFile> {
   const dataPath = join(dataDir, DATA_FILE);
   let text: string;
   try {
@@ -116,7 +92,7 @@ async function loadDataFile(
     stored = JSON.parse(text);
   } catch {
     // The parser's message quotes the file's content (A57).
-    throw await setAside(dataDir, clock, 'it is not valid JSON');
+    throw invalidFile(dataDir, 'it is not valid JSON');
   }
 
   const version = schemaVersionOf(stored);
@@ -125,34 +101,12 @@ async function loadDataFile(
       `${DATA_FILE} is from a newer DeskReps (schema ${String(version)}); update DeskReps`,
     );
   }
-  const steps =
-    version !== undefined && version < DATA_SCHEMA_VERSION
-      ? migrationSteps(version, migrations)
-      : [];
 
-  let current = stored;
-  if (steps.length > 0) {
-    await writeExtraBackup(dataDir, 'before-migration', clock.now());
-    try {
-      for (const step of steps) current = step.up(current);
-    } catch {
-      throw await setAside(
-        dataDir,
-        clock,
-        `the migration from schema ${String(version)} failed on it`,
-      );
-    }
-  }
-
-  const result = DataFileSchema.safeParse(current, {
+  const result = DataFileSchema.safeParse(stored, {
     error: plainIssueMessage,
   });
   if (!result.success) {
-    throw await setAside(dataDir, clock, describeIssue(result.error));
-  }
-  if (steps.length > 0) {
-    await rotateDailyBackups(dataDir, clock.now());
-    await writeDataFile(dataPath, result.data);
+    throw invalidFile(dataDir, describeIssue(result.error));
   }
   return result.data;
 }
@@ -166,25 +120,6 @@ function schemaVersionOf(stored: unknown): number | undefined {
     : undefined;
 }
 
-// Every step from the file's version up to the current one, in order; the
-// file is left untouched when one of them is missing.
-function migrationSteps(
-  version: number,
-  migrations: readonly Migration[],
-): Migration[] {
-  const steps: Migration[] = [];
-  for (let from = version; from < DATA_SCHEMA_VERSION; from++) {
-    const step = migrations.find((migration) => migration.from === from);
-    if (step === undefined) {
-      throw new LoadRefusedError(
-        `${DATA_FILE} is from an older DeskReps (schema ${String(version)}) that this version cannot migrate; open it with a DeskReps version that migrates schema ${String(version)} first`,
-      );
-    }
-    steps.push(step);
-  }
-  return steps;
-}
-
 function describeIssue(error: z.ZodError): string {
   const [issue] = error.issues;
   if (issue === undefined) return 'it fails the schema';
@@ -192,57 +127,21 @@ function describeIssue(error: z.ZodError): string {
   return `${path === '' ? 'the file' : path} ${issue.message}`;
 }
 
-// The invalid file is renamed, never overwritten, so the user can repair it;
-// besides the file just set aside only the newest ones are kept (SR-18).
-async function setAside(
-  dataDir: string,
-  clock: Clock,
-  reason: string,
-): Promise<LoadRefusedError> {
-  const setAsideName = await freeSetAsideName(dataDir, clock.now());
-  const setAsidePath = join(dataDir, setAsideName);
-  await rename(join(dataDir, DATA_FILE), setAsidePath);
-
-  // Sorted by stamp, so after a clock set back the file just set aside would
-  // count as the oldest.
-  const olderFiles = (await readdir(dataDir))
-    .filter((name) => SET_ASIDE_FILE.test(name) && name !== setAsideName)
-    .sort()
-    .reverse();
-  for (const name of olderFiles.slice(SET_ASIDE_INVALID_FILES - 1)) {
-    await rm(join(dataDir, name));
-  }
-
+function invalidFile(dataDir: string, reason: string): LoadRefusedError {
   return new LoadRefusedError(
-    `${DATA_FILE} is invalid: ${reason}; it was moved to ${setAsidePath}; ${restoreHint(dataDir)}`,
+    `${DATA_FILE} is invalid: ${reason}; ${restoreHint(dataDir)}`,
   );
-}
-
-// A second set-aside within the same second gets a numbered name.
-async function freeSetAsideName(dataDir: string, now: Date): Promise<string> {
-  const stamped = `${DATA_FILE}.invalid-${fileStamp(now)}`;
-  for (let suffix = 1; ; suffix++) {
-    const name = suffix === 1 ? stamped : `${stamped}-${String(suffix)}`;
-    try {
-      await lstat(join(dataDir, name));
-    } catch (error) {
-      if (isErrorCode(error, 'ENOENT')) return name;
-      throw error;
-    }
-  }
 }
 
 function restoreHint(dataDir: string): string {
-  return `restore one with cp ${join(dataDir, `${DATA_FILE}.bak.1`)} ${join(dataDir, DATA_FILE)}`;
+  return `restore it with cp ${join(dataDir, BACKUP_FILE)} ${join(dataDir, DATA_FILE)}`;
 }
 
 async function seedFirstRun(dataDir: string, clock: Clock): Promise<DataFile> {
-  const leftovers = (await readdir(dataDir)).filter((name) =>
-    LEFTOVER_FILE.test(name),
-  );
-  if (leftovers.length > 0) {
+  // A missing data.json next to its backup is never a first run (§3.5).
+  if ((await readdir(dataDir)).includes(BACKUP_FILE)) {
     throw new LoadRefusedError(
-      `${DATA_FILE} is missing but backups exist in ${dataDir}; ${restoreHint(dataDir)}`,
+      `${DATA_FILE} is missing but a backup exists in ${dataDir}; ${restoreHint(dataDir)}`,
     );
   }
 
@@ -261,7 +160,7 @@ async function seedFirstRun(dataDir: string, clock: Clock): Promise<DataFile> {
     entries: [],
     reminders: [],
   });
-  // Nothing to back up yet: the first daily backup comes with the next write
+  // Nothing to back up yet: the first backup comes with the next write
   // (A48).
   await writeDataFile(join(dataDir, DATA_FILE), seeded);
   return seeded;
@@ -308,7 +207,7 @@ function createRepository(
       );
     }
     try {
-      await rotateDailyBackups(dataDir, clock.now());
+      await takeDailyBackup(dataDir, clock.now());
       await writeDataFile(dataPath, result.data);
     } catch (error) {
       throw new StorageError(
