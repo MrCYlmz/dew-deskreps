@@ -495,6 +495,38 @@ describe.each([
     expect(logFields(form).note()).toHaveValue('ok');
   });
 
+  // The open request is dropped, not queued (team lead, 2026-12-02).
+  it('closes the sent form with its confirmation on 201 and opens no other form', async () => {
+    const { user, daemon, answer } = await sendingForOpenReminder();
+    await open(user, daemon);
+
+    answer.resolve({
+      entries: [
+        {
+          id: NEW_ENTRY_ID,
+          exerciseId: PUSH_UPS_ID,
+          amount: 15,
+          at: isoFromLocalTime(11, 0),
+          note: 'ok',
+          reminderId: OPEN_REMINDER_ID,
+        },
+      ],
+      reminder: {
+        ...openAt1000,
+        status: 'done',
+        resolvedAt: isoFromLocalTime(11, 0),
+      },
+    });
+
+    await waitFor(() => {
+      expect(
+        logStatusLine('Logged Push-ups: 15 reps for the 10:00 reminder.'),
+      ).toBeInTheDocument();
+    });
+    expect(openLogForms()).toEqual([]);
+    expect(manualLogButton()).toBeInTheDocument();
+  });
+
   it.each([
     {
       case: 'a 500',
