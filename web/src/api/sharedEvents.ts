@@ -30,6 +30,9 @@ export function shareEvents(client: ApiClient): SharedEvents {
       onReconnected() {
         for (const handlers of subscribers) handlers.onReconnected();
       },
+      onOpenLogForm(reminderId) {
+        for (const handlers of subscribers) handlers.onOpenLogForm(reminderId);
+      },
     });
   }
 

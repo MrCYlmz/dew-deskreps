@@ -6,6 +6,8 @@ import type {
   ErrorCode,
   Exercise,
   PatchExerciseRequest,
+  PostEntriesRequest,
+  PostEntriesResponse,
   PostExerciseRequest,
   Reminder,
   StateResponse,
@@ -16,6 +18,7 @@ import {
   type EventHandlers,
 } from '../../src/api/client';
 import {
+  NEW_ENTRY_ID,
   NEW_EXERCISE_ID,
   configWith,
   isoFromLocalTime,
@@ -43,6 +46,7 @@ export interface FakeDaemon {
   missed: Reminder[];
   sendState(state: StateResponse): Promise<void>;
   sendChanged(kind: ChangedEvent['kind']): Promise<void>;
+  sendOpenLogForm(reminderId: string): Promise<void>;
   closeStream(): Promise<void>;
   reconnectStream(): Promise<void>;
   changeOnWrite(change: () => void): void;
@@ -139,6 +143,9 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
           return write(updated);
         },
       ),
+      logEntries: vi.fn((request: PostEntriesRequest) =>
+        write(loggedEntries(daemon, request)),
+      ),
       pause: vi.fn(() => write({ pause: { until: isoFromLocalTime(12, 30) } })),
       resume: vi.fn(() => write(undefined)),
       subscribe: vi.fn((subscriber: EventHandlers) => {
@@ -159,6 +166,11 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
         subscribedHandlers().onChanged(kind);
       });
     },
+    async sendOpenLogForm(reminderId) {
+      await act(() => {
+        subscribedHandlers().onOpenLogForm(reminderId);
+      });
+    },
     async closeStream() {
       await act(() => {
         subscribedHandlers().onClosed();
@@ -174,6 +186,33 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
     },
   };
   return daemon;
+}
+
+// As POST /api/entries answers: the entries as stored, and the reminder they
+// resolved, looked up among the open and missed ones the daemon holds.
+function loggedEntries(
+  daemon: FakeDaemon,
+  request: PostEntriesRequest,
+): PostEntriesResponse {
+  const now = new Date().toISOString();
+  const { reminderId } = request;
+  const resolved =
+    reminderId === undefined
+      ? undefined
+      : ([daemon.state.openReminder, ...daemon.missed].find(
+          (reminder) => reminder?.id === reminderId,
+        ) ?? reminderWith({ id: reminderId }));
+  return {
+    entries: request.entries.map((entry) => ({
+      id: NEW_ENTRY_ID,
+      ...entry,
+      at: entry.at ?? now,
+      ...(reminderId === undefined ? {} : { reminderId }),
+    })),
+    reminder: resolved
+      ? { ...resolved, status: 'done', resolvedAt: now }
+      : null,
+  };
 }
 
 // As POST /api/exercises stores it (AC 1).

@@ -4,6 +4,7 @@ import { Announcer } from '../../components/atoms/Announcer';
 import { ActiveExercises } from '../../components/organisms/ActiveExercises';
 import { ArchivedExercises } from '../../components/organisms/ArchivedExercises';
 import { PageLayout } from '../../components/templates/PageLayout';
+import { tabSignalOf } from '../../logic/tabSignal';
 import { useTabSignal } from '../useTabSignal';
 import type { ExercisesViewModel } from './useExercises';
 
@@ -13,7 +14,12 @@ interface ExercisesPageProps {
 }
 
 export function ExercisesPage({ viewModel, nav }: ExercisesPageProps) {
-  useTabSignal(viewModel.reminderPending);
+  useTabSignal(
+    tabSignalOf({
+      reminderPending: viewModel.reminderPending,
+      logFormMarker: false,
+    }),
+  );
   return (
     <PageLayout title="DeskReps" nav={nav}>
       {viewModel.streamClosed && (

@@ -99,16 +99,20 @@ describe('Missed today list (AC 16)', () => {
     ).toBeInTheDocument();
   });
 
-  it('gives each item Done and Skip named with its time, and never Snooze', async () => {
+  it('gives each item Done, Skip and Log other… named with its time, and never Snooze', async () => {
     await renderToday(withMissed([pushUpsAt1032]));
 
     const item = missedItem(0);
     expect(within(item).getAllByRole('button')).toEqual([
       within(item).getByRole('button', { name: 'Done, 10:32 reminder' }),
       within(item).getByRole('button', { name: 'Skip, 10:32 reminder' }),
+      within(item).getByRole('button', { name: 'Log other…, 10:32 reminder' }),
     ]);
     expect(button('Done, 10:32 reminder')).toHaveTextContent(/^Done$/);
     expect(button('Skip, 10:32 reminder')).toHaveTextContent(/^Skip$/);
+    expect(button('Log other…, 10:32 reminder')).toHaveTextContent(
+      /^Log other…$/,
+    );
     expect(
       within(missedSection()).queryByRole('button', { name: /Snooze/ }),
     ).not.toBeInTheDocument();
@@ -140,7 +144,7 @@ describe('Missed today list (AC 16)', () => {
       exercises: [exerciseWith({ active: false })],
     },
   ])(
-    'leaves Done out for an item with $case',
+    'leaves Done out for an item with $case, and keeps Log other…',
     async ({ reminder, time, exercises }) => {
       await renderToday(fakeDaemon({ missed: [reminder], exercises }));
 
@@ -150,6 +154,9 @@ describe('Missed today list (AC 16)', () => {
       ).toBeInTheDocument();
       expect(within(item).getAllByRole('button')).toEqual([
         within(item).getByRole('button', { name: `Skip, ${time} reminder` }),
+        within(item).getByRole('button', {
+          name: `Log other…, ${time} reminder`,
+        }),
       ]);
     },
   );
