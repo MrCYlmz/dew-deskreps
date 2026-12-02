@@ -583,3 +583,47 @@ body {
   );
   gap: var(--space-4);
 }
+
+/* LogPlace and LogForm (organisms) */
+.log-place {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.log-status {
+  margin: 0;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-4);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-medium);
+  background: var(--color-surface);
+}
+
+.log-form .section__heading {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* Pairs from a 600 px page, without a media query. */
+.log-form__fields {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(min(100%, var(--form-pair-min-width)), 1fr)
+  );
+  gap: var(--space-4);
+}
+
+.log-form__wide {
+  grid-column: 1 / -1;
+}

@@ -1,5 +1,6 @@
 export type ActionName =
   | 'done'
+  | 'log'
   | 'snooze'
   | 'skip'
   | 'pause'
@@ -17,6 +18,7 @@ export type ActionFailure =
 
 const prefixes: Record<ActionName, string> = {
   done: 'Couldn’t log it.',
+  log: 'Couldn’t log it.',
   snooze: 'Couldn’t snooze.',
   skip: 'Couldn’t skip.',
   pause: 'Couldn’t pause.',
