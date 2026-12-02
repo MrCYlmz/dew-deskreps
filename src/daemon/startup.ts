@@ -264,9 +264,6 @@ async function run(
   // AC 12: open event streams never end on their own and would hold the
   // server's close.
   events.close();
-  const closed = daemon.stop().catch((error: unknown) => {
-    logger.warn(`closing the server failed: ${messageOf(error)}`);
-  });
   let code: number;
   if (reason.kind === 'signal') {
     logger.info('stopping');
@@ -282,6 +279,11 @@ async function run(
     reportFailure(`stopping after an ${reason.event}`);
     code = 1;
   }
+  // SR-7: the bound port alone keeps a second daemon from writing data.json,
+  // so it is freed only after the pending writes.
+  const closed = daemon.stop().catch((error: unknown) => {
+    logger.warn(`closing the server failed: ${messageOf(error)}`);
+  });
   daemon.closeConnections();
   // The open notification closes with its notify-send (SPEC §5).
   await endPrograms();
