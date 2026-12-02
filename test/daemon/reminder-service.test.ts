@@ -1914,6 +1914,24 @@ describe('the browser handoff (GH-49)', () => {
     expect(await warningCodes(app)).toEqual([]);
   });
 
+  test('a reminder that becomes missed after the click is still handed off (AC 3, A58)', async () => {
+    // No nag and a minute to the missed marking: missed 30 s after the click.
+    const app = await open({
+      config: { ...testConfig, nagRepeatMinutes: 1, maxNags: 0 },
+    });
+    const fired = await fireFirst(app);
+    app.clock.set(new Date(firstDue.getTime() + 30_000));
+    await clickBody(app);
+    await browserOpened(app);
+
+    await tickAt(app, minutesAfter(firstDue, 1));
+    await settle();
+    expect((await storedReminder(app, fired.id)).status).toBe('missed');
+    const { sent } = await tabConnects(app);
+
+    expect(reminderIdsOpened(sent)).toEqual([fired.id]);
+  });
+
   test('a reminder snoozed after the click is still handed off (AC 3)', async () => {
     const app = await open();
     const fired = await fireFirst(app);

@@ -1573,6 +1573,48 @@ describe('desktop notifications and sound (GH-4)', () => {
     expect(started.clock.intervals()).toEqual([]);
   });
 
+  function linesNaming(started: Started, text: string): string[] {
+    return [
+      ...started.logger.messages('warn'),
+      ...started.logger.messages('error'),
+    ].filter((line) => line.includes(text));
+  }
+
+  test('an xdg-open the stop ends with SIGINT logs no failure (GH-49 AC 4, SPEC §5 lifecycle)', async () => {
+    const where = await folders();
+    const started = await clickedWithNoTab(where);
+    const browserOpen = onlyOne(started.programs.browserOpens());
+
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    expect(browserOpen.signals).toEqual(['SIGINT']);
+    expect(linesNaming(started, 'xdg-open')).toEqual([]);
+  });
+
+  test('an xdg-open the stop has to kill with SIGKILL logs no failure (GH-49 AC 4, SPEC §5 lifecycle)', async () => {
+    const where = await folders();
+    const started = await clickedWithNoTab(where);
+    const browserOpen = onlyOne(started.programs.browserOpens());
+    browserOpen.hangs = true;
+
+    started.process.emit('SIGTERM');
+    let exitedWith: number | undefined;
+    void started.run.exited.then((code) => {
+      exitedWith = code;
+    });
+    // The stop waits on the injected clock before it escalates.
+    for (let ms = 0; ms < 10_000 && exitedWith === undefined; ms += 1_000) {
+      await settle();
+      await started.clock.runFor(1_000);
+      await settle();
+    }
+    expect(await started.run.exited).toBe(0);
+
+    expect(browserOpen.signals).toContain('SIGKILL');
+    expect(linesNaming(started, 'xdg-open')).toEqual([]);
+  });
+
   test('a stop with a handoff pending leaves no timer on the clock (GH-49, A58)', async () => {
     const where = await folders();
     const started = await clickedWithNoTab(where);
