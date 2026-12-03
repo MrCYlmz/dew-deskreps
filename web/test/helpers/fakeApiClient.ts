@@ -3,8 +3,11 @@ import { vi, type Mock } from 'vitest';
 import type {
   ChangedEvent,
   Config,
+  EntriesQuery,
   ErrorCode,
   Exercise,
+  LogEntry,
+  PatchEntryRequest,
   PatchExerciseRequest,
   PostEntriesRequest,
   PostEntriesResponse,
@@ -36,7 +39,7 @@ export type FakeApiClient = {
 // fields, the writes answer as the daemon would on success, and the test
 // pushes events through the handlers the view subscribed with. A write first
 // applies the change set with `changeOnWrite`, so a refetch after it reads the
-// daemon's new data; an exercise write also stores the exercise it answers
+// daemon's new data; an exercise or entry write also stores what it answers
 // with, as the daemon does.
 export interface FakeDaemon {
   api: FakeApiClient;
@@ -44,6 +47,7 @@ export interface FakeDaemon {
   exercises: Exercise[];
   config: Config;
   missed: Reminder[];
+  entries: LogEntry[];
   sendState(state: StateResponse): Promise<void>;
   sendChanged(kind: ChangedEvent['kind']): Promise<void>;
   sendOpenLogForm(reminderId: string): Promise<void>;
@@ -57,6 +61,7 @@ interface FakeDaemonOptions {
   exercises?: Exercise[];
   config?: Config;
   missed?: Reminder[];
+  entries?: LogEntry[];
 }
 
 export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
@@ -80,6 +85,7 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
     exercises: options.exercises ?? [pushUps, plank],
     config: options.config ?? configWith({}),
     missed: options.missed ?? [],
+    entries: options.entries ?? [],
     api: {
       getState: vi.fn(() => Promise.resolve(daemon.state)),
       getExercises: vi.fn(() =>
@@ -146,6 +152,27 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
       logEntries: vi.fn((request: PostEntriesRequest) =>
         write(loggedEntries(daemon, request)),
       ),
+      getEntries: vi.fn((query: EntriesQuery) =>
+        Promise.resolve(entriesPage(daemon.entries, query)),
+      ),
+      updateEntry: vi.fn((entryId: string, changes: PatchEntryRequest) => {
+        const stored = daemon.entries.find((entry) => entry.id === entryId);
+        if (!stored) {
+          return Promise.reject(daemonError('not_found', 'No such entry'));
+        }
+        const updated = updatedEntry(stored, changes);
+        daemon.entries = daemon.entries.map((entry) =>
+          entry.id === entryId ? updated : entry,
+        );
+        return write(updated);
+      }),
+      deleteEntry: vi.fn((entryId: string) => {
+        if (!daemon.entries.some((entry) => entry.id === entryId)) {
+          return Promise.reject(daemonError('not_found', 'No such entry'));
+        }
+        daemon.entries = daemon.entries.filter((entry) => entry.id !== entryId);
+        return write(undefined);
+      }),
       pause: vi.fn(() => write({ pause: { until: isoFromLocalTime(12, 30) } })),
       resume: vi.fn(() => write(undefined)),
       subscribe: vi.fn((subscriber: EventHandlers) => {
@@ -212,6 +239,53 @@ function loggedEntries(
     reminder: resolved
       ? { ...resolved, status: 'done', resolvedAt: now }
       : null,
+  };
+}
+
+function localDateOf(timestamp: string): string {
+  const at = new Date(timestamp);
+  return [
+    String(at.getFullYear()),
+    String(at.getMonth() + 1).padStart(2, '0'),
+    String(at.getDate()).padStart(2, '0'),
+  ].join('-');
+}
+
+// As GET /api/entries answers: the entries whose local date of `at` lies in
+// from–to, newest first, one page of them, and how many there are in all.
+function entriesPage(
+  entries: LogEntry[],
+  { from, to, limit, offset }: EntriesQuery,
+): { entries: LogEntry[]; total: number } {
+  const matching = entries
+    .filter((entry) => {
+      const date = localDateOf(entry.at);
+      return (
+        (from === undefined || date >= from) && (to === undefined || date <= to)
+      );
+    })
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  return {
+    entries: matching.slice(offset, offset + limit),
+    total: matching.length,
+  };
+}
+
+// As PATCH /api/entries/:id stores it: null clears sets or note; the entry
+// keeps its reminderId (GH-7 AC 1).
+function updatedEntry(stored: LogEntry, changes: PatchEntryRequest): LogEntry {
+  const { sets: storedSets, note: storedNote, ...storedFields } = stored;
+  const sets =
+    changes.sets === undefined ? storedSets : (changes.sets ?? undefined);
+  const note =
+    changes.note === undefined ? storedNote : (changes.note ?? undefined);
+  return {
+    ...storedFields,
+    exerciseId: changes.exerciseId ?? stored.exerciseId,
+    amount: changes.amount ?? stored.amount,
+    at: changes.at ?? stored.at,
+    ...(sets === undefined ? {} : { sets }),
+    ...(note === undefined ? {} : { note }),
   };
 }
 

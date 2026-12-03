@@ -91,6 +91,15 @@ export interface NewEntries {
   reminderId?: string | undefined;
 }
 
+// FR-21: null clears `sets` or `note`; `reminderId` is not editable (A52).
+export interface EntryChanges {
+  exerciseId?: string | undefined;
+  amount?: number | undefined;
+  sets?: number | null | undefined;
+  at?: string | undefined;
+  note?: string | null | undefined;
+}
+
 // FR-4: a pause for a number of minutes or until a time.
 export type PauseRequest = { minutes: number } | { until: string };
 
@@ -125,6 +134,9 @@ export interface ReminderService {
   log(
     request: NewEntries,
   ): Promise<{ entries: LogEntry[]; reminder: Reminder | undefined }>;
+  // FR-21: neither reschedules nor changes a reminder (A52).
+  editEntry(id: string, changes: EntryChanges): Promise<LogEntry>;
+  deleteEntry(id: string): Promise<void>;
   // Resolves to the pause's end.
   pause(request: PauseRequest): Promise<Date>;
   resume(): Promise<void>;
@@ -228,16 +240,20 @@ export function createReminderService({
     return JSON.stringify(currentState());
   }
 
-  // A53: an exercise's hasEntries changes with its first entry.
+  // A53: an exercise's hasEntries changes with its first or last entry.
   function publishEntries(
-    data: DataFile,
-    added: readonly LogEntry[],
+    before: readonly LogEntry[],
+    after: readonly LogEntry[],
     resolvedReminder: boolean,
   ): void {
     if (resolvedReminder) events.changed('reminders');
     events.changed('entries');
-    const logged = new Set(data.entries.map(({ exerciseId }) => exerciseId));
-    if (added.some(({ exerciseId }) => !logged.has(exerciseId))) {
+    const loggedBefore = loggedExercises(before);
+    const loggedAfter = loggedExercises(after);
+    if (
+      loggedBefore.size !== loggedAfter.size ||
+      [...loggedAfter].some((exerciseId) => !loggedBefore.has(exerciseId))
+    ) {
       events.changed('exercises');
     }
   }
@@ -478,6 +494,14 @@ export function createReminderService({
     }
   }
 
+  function findEntry(data: DataFile, id: string): LogEntry {
+    const entry = data.entries.find((stored) => stored.id === id);
+    if (entry === undefined) {
+      throw new RequestRefused('not_found', 'No such entry');
+    }
+    return entry;
+  }
+
   function checkExercises(data: DataFile, entries: readonly NewEntry[]): void {
     const named = entries.map(({ exerciseId }) =>
       data.exercises.find(({ id }) => id === exerciseId),
@@ -606,7 +630,7 @@ export function createReminderService({
       entries: [...data.entries, entry],
     });
     followEntries(data, reminder, [now.getTime()], now);
-    publishEntries(data, [entry], true);
+    publishEntries(data.entries, [...data.entries, entry], true);
     return { reminder: resolved, entries: [entry] };
   }
 
@@ -866,8 +890,88 @@ export function createReminderService({
           timed.map(({ time }) => time),
           now,
         );
-        publishEntries(data, entries, resolved !== undefined);
+        publishEntries(
+          data.entries,
+          [...data.entries, ...entries],
+          resolved !== undefined,
+        );
         return { entries, reminder: resolved };
+      }),
+
+    // FR-21, A52: the interval start and every reminder stay as they are.
+    editEntry: (id, changes) =>
+      serialized(async () => {
+        const now = clock.now();
+        const data = current();
+        const entry = findEntry(data, id);
+        if (
+          changes.exerciseId !== undefined &&
+          changes.exerciseId !== entry.exerciseId
+        ) {
+          const exercise = data.exercises.find(
+            ({ id: exerciseId }) => exerciseId === changes.exerciseId,
+          );
+          if (exercise === undefined) {
+            throw new RequestRefused(
+              'unknown_exercise',
+              'exerciseId names no exercise',
+            );
+          }
+          // A2: a disabled exercise can take entries, an archived one cannot;
+          // an entry already on an archived exercise may stay there.
+          if (!exercise.active) {
+            throw new RequestRefused(
+              'exercise_archived',
+              'exerciseId names an archived exercise',
+            );
+          }
+        }
+        const time =
+          changes.at === undefined ? undefined : Date.parse(changes.at);
+        if (time !== undefined && time > now.getTime()) {
+          throw new RequestRefused(
+            'invalid_request',
+            'at must not be in the future',
+          );
+        }
+
+        const sets = changes.sets === undefined ? entry.sets : changes.sets;
+        const note = changes.note === undefined ? entry.note : changes.note;
+        const edited: LogEntry = {
+          id: entry.id,
+          exerciseId: changes.exerciseId ?? entry.exerciseId,
+          amount: changes.amount ?? entry.amount,
+          ...(sets !== null && sets !== undefined && { sets }),
+          // SR-5: a new instant in the normal form, so a long fraction does
+          // not grow the file; the stored instant keeps its stored form
+          // (A33), so naming it again is no change.
+          at:
+            time === undefined || time === Date.parse(entry.at)
+              ? entry.at
+              : new Date(time).toISOString(),
+          ...(entry.reminderId !== undefined && {
+            reminderId: entry.reminderId,
+          }),
+          ...(note !== null && note !== undefined && { note }),
+        };
+        if (sameEntry(edited, entry)) return entry;
+
+        const entries = data.entries.map((stored) =>
+          stored.id === id ? edited : stored,
+        );
+        await writeRequest({ ...data, entries });
+        publishEntries(data.entries, entries, false);
+        return edited;
+      }),
+
+    // FR-21, A52: the interval start and every reminder stay as they are.
+    deleteEntry: (id) =>
+      serialized(async () => {
+        const data = current();
+        findEntry(data, id);
+        const entries = data.entries.filter((stored) => stored.id !== id);
+        await writeRequest({ ...data, entries });
+        publishEntries(data.entries, entries, false);
       }),
 
     // FR-4, A5; pausing while paused replaces the end.
@@ -937,6 +1041,20 @@ function requestedPauseEnd(until: string, now: Date): Date {
     );
   }
   return end;
+}
+
+function loggedExercises(entries: readonly LogEntry[]): Set<string> {
+  return new Set(entries.map(({ exerciseId }) => exerciseId));
+}
+
+function sameEntry(a: LogEntry, b: LogEntry): boolean {
+  return (
+    a.exerciseId === b.exerciseId &&
+    a.amount === b.amount &&
+    a.sets === b.sets &&
+    a.at === b.at &&
+    a.note === b.note
+  );
 }
 
 function snoozeRanOut(reminder: Reminder, now: Date): boolean {

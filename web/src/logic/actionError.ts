@@ -9,7 +9,8 @@ export type ActionName =
   | 'save'
   | 'disable'
   | 'enable'
-  | 'remove';
+  | 'remove'
+  | 'delete';
 
 export type ActionFailure =
   | { kind: 'daemon'; message: string }
@@ -28,6 +29,7 @@ const prefixes: Record<ActionName, string> = {
   disable: 'Couldn’t disable it.',
   enable: 'Couldn’t enable it.',
   remove: 'Couldn’t remove it.',
+  delete: 'Couldn’t delete it.',
 };
 
 // A fixed sentence per action, then what went wrong; the daemon's message is

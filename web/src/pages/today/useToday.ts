@@ -3,16 +3,23 @@ import type {
   ChangedEvent,
   Config,
   Exercise,
+  LogEntry,
   NewEntry,
   PauseRequest,
   Reminder,
   SkipRequest,
   StateResponse,
 } from '../../../../src/api/contract';
-import { ApiError, type ApiClient } from '../../api/client';
+import { ApiError, type ApiClient, type ApiFailure } from '../../api/client';
 import type { ShownLogFailure } from '../../components/organisms/LogForm';
 import type { LogPlaceFocusRequest } from '../../components/organisms/LogPlace';
+import type {
+  EntryFocusRequest,
+  EntryFocusTarget,
+  EntryPanel,
+} from '../../components/organisms/TodaysEntries';
 import { actionErrorText, type ActionName } from '../../logic/actionError';
+import { entryChanges } from '../../logic/entryEdit';
 import { formatClockTime } from '../../logic/formatClockTime';
 import { formatDueTime } from '../../logic/formatDueTime';
 import { localDate } from '../../logic/localDate';
@@ -24,14 +31,21 @@ import {
   logConfirmation,
   logFormPrefill,
   notOpenOfferText,
+  placeEditFailure,
   placeLogFailure,
   type LogFormValues,
   type LogTimeRule,
 } from '../../logic/logForm';
 import { isSameState } from '../../logic/sameState';
 import { usableSuggestionText } from '../../logic/suggestion';
+import {
+  entryAmountText,
+  entryLabel,
+  withEntry,
+  withoutEntry,
+} from '../../logic/todaysEntries';
 
-export type RefetchKind = Exclude<ChangedEvent['kind'], 'entries'>;
+export type RefetchKind = ChangedEvent['kind'];
 
 export interface ActionStatus {
   busy: boolean;
@@ -99,6 +113,24 @@ export interface TodayReady {
   onOpenLog: (reminder: Reminder | null) => void;
   onLogSubmit: (entry: NewEntry, exercise: Exercise) => void;
   onLogCancel: () => void;
+  // Today's entries (GH-7): the local date they are for, newest first.
+  entriesDate: string;
+  entries: readonly LogEntry[];
+  entryPanel: EntryPanel | null;
+  entryBusy: boolean;
+  entryFailure: ShownLogFailure | null;
+  deleteError: string | null;
+  entryFocus: EntryFocusRequest | null;
+  onOpenEntryPanel: (panel: EntryPanel) => void;
+  onCloseEntryPanel: () => void;
+  onSaveEntry: (entry: LogEntry, values: LogFormValues) => void;
+  onDeleteEntry: (entry: LogEntry) => void;
+}
+
+// The entries of one local date, as one complete set of pages.
+interface EntriesDay {
+  date: string;
+  entries: readonly LogEntry[];
 }
 
 export type TodayViewModel =
@@ -110,6 +142,8 @@ const idle: ActionStatus = { busy: false, error: null, confirming: false };
 const CARD = 'card';
 const PAUSE = 'pause';
 const missedKey = (reminderId: string) => `missed:${reminderId}`;
+// The most GET /api/entries returns at once (decisions 2026-11-28).
+const ENTRIES_PAGE_LIMIT = 500;
 
 // Keeps the actions still in flight and drops the finished ones with their
 // errors, for the keys `matches` picks.
@@ -138,6 +172,7 @@ export function useToday(
     exercises: false,
     config: false,
     reminders: false,
+    entries: false,
   });
   const [streamClosed, setStreamClosed] = useState(false);
   const [announcement, setAnnouncement] = useState<Announcement | null>(null);
@@ -146,6 +181,14 @@ export function useToday(
   const [logStatus, setLogStatus] = useState<string | null>(null);
   const [logFocus, setLogFocus] = useState<LogPlaceFocusRequest | null>(null);
   const [logFormMarker, setLogFormMarker] = useState(false);
+  const [entriesDay, setEntriesDay] = useState<EntriesDay>();
+  const [entryPanel, setEntryPanel] = useState<EntryPanel | null>(null);
+  const [entryBusy, setEntryBusy] = useState(false);
+  const [entryFailure, setEntryFailure] = useState<ShownLogFailure | null>(
+    null,
+  );
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [entryFocus, setEntryFocus] = useState<EntryFocusRequest | null>(null);
 
   const mounted = useRef(true);
   // Only the newest request of each kind may land, so a slow old answer never
@@ -155,6 +198,7 @@ export function useToday(
     exercises: 0,
     config: 0,
     reminders: 0,
+    entries: 0,
   });
   const shownDate = useRef(localDate(new Date()));
   const inFlight = useRef(new Set<string>());
@@ -168,6 +212,11 @@ export function useToday(
   const openLog = useRef<LogFormStatus | null>(null);
   const logIds = useRef(0);
   const nextLogId = () => ++logIds.current;
+  const shownDay = useRef<EntriesDay | null>(null);
+  const openEntry = useRef<EntryPanel | null>(null);
+  const entryInFlight = useRef(false);
+  const entryIds = useRef(0);
+  const nextEntryId = () => ++entryIds.current;
 
   function load<Value>(
     resource: Resource,
@@ -227,7 +276,7 @@ export function useToday(
         void load('config', () => api.getConfig(), setConfig);
         break;
       case 'entries':
-        // The Today view shows no entries yet (#23).
+        loadEntries();
         break;
     }
   }
@@ -250,6 +299,14 @@ export function useToday(
     if (today !== shownDate.current) {
       shownDate.current = today;
       loadMissed();
+      loadEntries();
+      // The entry is no longer today's, and the view shows only today
+      // (GH-7 UI draft Q16).
+      if (openEntry.current) {
+        showEntryPanel(null);
+        moveEntryFocus({ kind: 'heading' });
+        announce('Edit closed: a new day started.');
+      }
     }
     closeIfResolvedElsewhere();
   }
@@ -275,6 +332,7 @@ export function useToday(
         loadMissed();
         refetch('exercises');
         refetch('config');
+        loadEntries();
       },
       // The app hands the event over as `logFormRequest`, also when it
       // arrives on another view (UI draft Q15).
@@ -284,6 +342,7 @@ export function useToday(
     refetch('exercises');
     refetch('config');
     loadMissed();
+    loadEntries();
     return () => {
       mounted.current = false;
       unsubscribe();
@@ -300,7 +359,7 @@ export function useToday(
     };
   }, []);
 
-  const loaded = !!state && !!exercises && !!config && !!missed;
+  const loaded = !!state && !!exercises && !!config && !!missed && !!entriesDay;
   useEffect(() => {
     if (!logFormRequest || !loaded) return;
     onLogFormRequestTaken(logFormRequest.id);
@@ -423,6 +482,7 @@ export function useToday(
           }
           void loadState();
           loadMissed();
+          loadEntries();
         },
         (error: unknown) => {
           if (!(error instanceof ApiError)) {
@@ -465,6 +525,180 @@ export function useToday(
     setAnnouncement({ id: announcements.current, text });
   }
 
+  // Every page of the date's entries; only a complete set is shown, so the
+  // totals never show half a day (GH-7 UI draft §3.2).
+  async function fetchDay(date: string): Promise<LogEntry[]> {
+    const entries: LogEntry[] = [];
+    for (;;) {
+      const page = await api.getEntries({
+        from: date,
+        to: date,
+        limit: ENTRIES_PAGE_LIMIT,
+        offset: entries.length,
+      });
+      entries.push(...page.entries);
+      // An empty page ends it too: entries deleted between two pages leave
+      // the total short of what is left.
+      if (entries.length >= page.total || page.entries.length === 0) {
+        return entries;
+      }
+    }
+  }
+
+  function loadEntries(): void {
+    const date = shownDate.current;
+    void load(
+      'entries',
+      () => fetchDay(date),
+      (entries) => {
+        showDay({ date, entries });
+      },
+    );
+  }
+
+  // An open form or confirmation whose entry left the list elsewhere closes;
+  // one whose edit or delete is under way waits for its answer (§3.7).
+  function showDay(next: EntriesDay): void {
+    const shown = shownDay.current;
+    const panel = openEntry.current;
+    if (panel && !entryInFlight.current && shown?.date === next.date) {
+      const left = shown.entries.find((entry) => entry.id === panel.entryId);
+      if (left && !next.entries.some((entry) => entry.id === left.id)) {
+        showEntryPanel(null);
+        announce(
+          `The ${entryLabel(left, shownExercises.current)} entry was deleted or moved elsewhere.`,
+        );
+      }
+    }
+    shownDay.current = next;
+    setEntriesDay(next);
+  }
+
+  // A write's own answer counts as newer than any entries request under way.
+  function showWrittenEntries(
+    change: (entries: readonly LogEntry[]) => LogEntry[],
+  ): void {
+    const shown = shownDay.current;
+    if (!shown) return;
+    latestRequest.current.entries += 1;
+    showDay({ date: shown.date, entries: change(shown.entries) });
+  }
+
+  function showEntryPanel(next: EntryPanel | null): void {
+    openEntry.current = next;
+    setEntryPanel(next);
+    setEntryFailure(null);
+    setDeleteError(null);
+  }
+
+  function moveEntryFocus(target: EntryFocusTarget): void {
+    setEntryFocus({ id: nextEntryId(), target });
+  }
+
+  function sendEntryWrite<Result>(
+    call: () => Promise<Result>,
+    onStored: (result: Result, panel: EntryPanel | null) => void,
+    onFailed: (failure: ApiFailure, panel: EntryPanel | null) => void,
+  ): void {
+    if (entryInFlight.current) return;
+    entryInFlight.current = true;
+    const sentFrom = openEntry.current;
+    setEntryBusy(true);
+    const settle = () => {
+      entryInFlight.current = false;
+      if (mounted.current) setEntryBusy(false);
+    };
+    call().then(
+      (result) => {
+        settle();
+        if (!mounted.current) return;
+        onStored(result, sentFrom);
+        loadEntries();
+      },
+      (error: unknown) => {
+        settle();
+        if (!(error instanceof ApiError)) throw error;
+        if (mounted.current) onFailed(error.failure, sentFrom);
+      },
+    );
+  }
+
+  // The entry is gone either way, so the row goes; focus follows it in the
+  // list (§3.6, §5).
+  function showEntryGone(
+    entry: LogEntry,
+    sentFrom: EntryPanel | null,
+    announcement: string,
+  ): void {
+    if (openEntry.current === sentFrom) showEntryPanel(null);
+    showWrittenEntries((entries) => withoutEntry(entries, entry.id));
+    announce(announcement);
+  }
+
+  function saveEntry(entry: LogEntry, values: LogFormValues): void {
+    if (entryInFlight.current) return;
+    const changes = entryChanges(entry, values);
+    if (!changes) {
+      showEntryPanel(null);
+      moveEntryFocus({ kind: 'edit', entryId: entry.id });
+      announce('No changes to save.');
+      return;
+    }
+    setEntryFailure(null);
+    sendEntryWrite(
+      () => api.updateEntry(entry.id, changes),
+      (saved, sentFrom) => {
+        showWrittenEntries((entries) => withEntry(entries, saved));
+        if (openEntry.current === sentFrom) {
+          showEntryPanel(null);
+          moveEntryFocus({ kind: 'edit', entryId: saved.id });
+        }
+        announce(
+          `Saved ${entryAmountText(saved, shownExercises.current)} at ${formatClockTime(saved.at)}.`,
+        );
+      },
+      (failure, sentFrom) => {
+        if (failure.kind === 'daemon' && failure.code === 'not_found') {
+          showEntryGone(
+            entry,
+            sentFrom,
+            `Couldn’t save: the ${formatClockTime(entry.at)} entry was deleted elsewhere.`,
+          );
+          loadEntries();
+          return;
+        }
+        if (openEntry.current === sentFrom) {
+          setEntryFailure({ id: nextEntryId(), ...placeEditFailure(failure) });
+        }
+      },
+    );
+  }
+
+  function deleteEntry(entry: LogEntry): void {
+    const label = entryLabel(entry, shownExercises.current);
+    setDeleteError(null);
+    sendEntryWrite(
+      () => api.deleteEntry(entry.id),
+      (_none, sentFrom) => {
+        showEntryGone(entry, sentFrom, `Deleted the ${label} entry.`);
+      },
+      (failure, sentFrom) => {
+        if (failure.kind === 'daemon' && failure.code === 'not_found') {
+          showEntryGone(
+            entry,
+            sentFrom,
+            `The ${label} entry was already deleted.`,
+          );
+          loadEntries();
+          return;
+        }
+        if (openEntry.current === sentFrom) {
+          setDeleteError(actionErrorText('delete', failure));
+        }
+      },
+    );
+  }
+
   function run<Result>(
     key: string,
     action: ActionName,
@@ -503,6 +737,7 @@ export function useToday(
           );
         });
         if (key.startsWith('missed:')) loadMissed();
+        if (action === 'done') loadEntries();
       },
       (error: unknown) => {
         if (!(error instanceof ApiError)) {
@@ -522,9 +757,12 @@ export function useToday(
     (failed.state && !state) ||
     (failed.exercises && !exercises) ||
     (failed.config && !config) ||
-    (failed.reminders && !missed);
+    (failed.reminders && !missed) ||
+    (failed.entries && !entriesDay);
   if (failedOnLoad) return { status: 'unreachable' };
-  if (!state || !exercises || !config || !missed) return { status: 'loading' };
+  if (!state || !exercises || !config || !missed || !entriesDay) {
+    return { status: 'loading' };
+  }
 
   const suggestionOf = (reminder: Reminder) =>
     usableSuggestionText(reminder.suggestion, exercises) ?? '';
@@ -536,9 +774,9 @@ export function useToday(
     config,
     missed,
     streamClosed,
-    refetchFailed: (['reminders', 'exercises', 'config'] as const).filter(
-      (kind) => failed[kind],
-    ),
+    refetchFailed: (
+      ['reminders', 'entries', 'exercises', 'config'] as const
+    ).filter((kind) => failed[kind]),
     announcement,
     cardAction: actions[CARD] ?? idle,
     pauseAction: actions[PAUSE] ?? idle,
@@ -620,5 +858,23 @@ export function useToday(
         closeLogForm(null, 'opener');
       }
     },
+    entriesDate: entriesDay.date,
+    entries: entriesDay.entries,
+    entryPanel,
+    entryBusy,
+    entryFailure,
+    deleteError,
+    entryFocus,
+    onOpenEntryPanel(panel) {
+      if (!entryInFlight.current) showEntryPanel(panel);
+    },
+    onCloseEntryPanel() {
+      const closed = openEntry.current;
+      if (!closed || entryInFlight.current) return;
+      showEntryPanel(null);
+      moveEntryFocus(closed);
+    },
+    onSaveEntry: saveEntry,
+    onDeleteEntry: deleteEntry,
   };
 }

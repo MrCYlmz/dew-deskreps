@@ -367,6 +367,43 @@ export const PostEntriesResponseSchema = z.strictObject({
 });
 export type PostEntriesResponse = z.infer<typeof PostEntriesResponseSchema>;
 
+export const EntryIdParamsSchema = z.strictObject({
+  id: z.uuid(),
+});
+export type EntryIdParams = z.infer<typeof EntryIdParamsSchema>;
+
+// PATCH /api/entries/:id
+// Any non-empty subset; null clears `sets` or `note`. `reminderId` is not
+// editable: the entry keeps it and the reminder stays done (A52). The service
+// refuses, after a 404 for an unknown entry, an unknown `exerciseId` with
+// unknown_exercise, a move to an archived exercise with 409
+// exercise_archived (staying on the current archived one is allowed), then an
+// `at` in the future with invalid_request; `at` is not checked against the
+// reminder's fire time (A52). A PATCH that changes nothing answers 200 with
+// no write. Never reschedules (FR-21).
+
+export const PatchEntryRequestSchema = z
+  .strictObject({
+    exerciseId: z.uuid().optional(),
+    amount: boundedInteger(1, 10_000).optional(),
+    sets: boundedInteger(1, 100).nullable().optional(),
+    at: TimestampSchema.optional(),
+    note: plainText(0, 500).nullable().optional(),
+  })
+  .refine((changes) => Object.keys(changes).length > 0, {
+    error: 'must name at least one field to change',
+  });
+export type PatchEntryRequest = z.infer<typeof PatchEntryRequestSchema>;
+
+export const PatchEntryResponseSchema = LogEntrySchema;
+export type PatchEntryResponse = z.infer<typeof PatchEntryResponseSchema>;
+
+// DELETE /api/entries/:id
+// 204 with no body. Never reschedules and never changes a reminder (A52).
+
+export const DeleteEntryRequestSchema = z.strictObject({});
+export type DeleteEntryRequest = z.infer<typeof DeleteEntryRequestSchema>;
+
 // GET /api/reminders
 // `from` and `to` are local dates, both inclusive, by the reminder's
 // `scheduledFor` day (§3.4).

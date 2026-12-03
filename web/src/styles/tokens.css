@@ -58,6 +58,8 @@
   --exercise-text-min-width: 12rem;
   /* GH-6: two form fields side by side from a 600 px page width. */
   --form-pair-min-width: 14rem;
+  /* GH-7: an entry row's text column before its buttons wrap below it. */
+  --entry-text-min-width: 12rem;
 }
 
 @media (prefers-color-scheme: dark) {

@@ -9,6 +9,7 @@ import { LogForm } from '../../components/organisms/LogForm';
 import { LogPlace } from '../../components/organisms/LogPlace';
 import { ReminderCard } from '../../components/organisms/ReminderCard';
 import { SessionSummary } from '../../components/organisms/SessionSummary';
+import { TodaysEntries } from '../../components/organisms/TodaysEntries';
 import { PageLayout } from '../../components/templates/PageLayout';
 import { TodayLayout } from '../../components/templates/TodayLayout';
 import { formatClockTime } from '../../logic/formatClockTime';
@@ -26,6 +27,7 @@ interface TodayPageProps {
 
 const refetchSubjects: Record<RefetchKind, string> = {
   reminders: 'today’s missed reminders',
+  entries: 'today’s entries',
   exercises: 'the exercises',
   config: 'the settings',
 };
@@ -190,6 +192,22 @@ function TodayContent({ viewModel }: { viewModel: TodayReady }) {
             },
           }))}
           skipReasons={config.skipReasons}
+        />
+      }
+      entries={
+        <TodaysEntries
+          date={viewModel.entriesDate}
+          entries={viewModel.entries}
+          exercises={exercises}
+          panel={viewModel.entryPanel}
+          busy={viewModel.entryBusy}
+          editFailure={viewModel.entryFailure}
+          deleteError={viewModel.deleteError}
+          focus={viewModel.entryFocus}
+          onOpen={viewModel.onOpenEntryPanel}
+          onClose={viewModel.onCloseEntryPanel}
+          onSave={viewModel.onSaveEntry}
+          onDelete={viewModel.onDeleteEntry}
         />
       }
       announcer={<Announcer message={viewModel.announcement} />}

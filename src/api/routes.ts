@@ -6,9 +6,12 @@ import type { ExerciseService } from '../daemon/exercise-service.js';
 import type { ReminderService } from '../daemon/reminder-service.js';
 import type { Repository } from '../domain/ports.js';
 import {
+  DeleteEntryRequestSchema,
   DoneRequestSchema,
+  EntryIdParamsSchema,
   EntriesQuerySchema,
   ExerciseIdParamsSchema,
+  PatchEntryRequestSchema,
   PatchExerciseRequestSchema,
   PauseRequestSchema,
   PostExerciseRequestSchema,
@@ -22,6 +25,7 @@ import {
   type DoneResponse,
   type EntriesResponse,
   type ExercisesResponse,
+  type PatchEntryResponse,
   type PatchExerciseResponse,
   type PauseResponse,
   type PostEntriesResponse,
@@ -57,6 +61,13 @@ export function registerRoutes(
   const reminderId = zValidator(
     'param',
     ReminderIdParamsSchema,
+    rejectInvalid,
+    plainMessages,
+  );
+
+  const entryId = zValidator(
+    'param',
+    EntryIdParamsSchema,
     rejectInvalid,
     plainMessages,
   );
@@ -145,6 +156,30 @@ export function registerRoutes(
             : reminderResponse(logged.reminder),
       };
       return c.json(body, 201);
+    },
+  );
+
+  app.patch(
+    '/api/entries/:id',
+    entryId,
+    zValidator('json', PatchEntryRequestSchema, rejectInvalid, plainMessages),
+    async (c) => {
+      const edited = await reminders.editEntry(
+        c.req.valid('param').id,
+        c.req.valid('json'),
+      );
+      const body: PatchEntryResponse = entryResponse(edited);
+      return c.json(body);
+    },
+  );
+
+  app.delete(
+    '/api/entries/:id',
+    entryId,
+    zValidator('json', DeleteEntryRequestSchema, rejectInvalid, plainMessages),
+    async (c) => {
+      await reminders.deleteEntry(c.req.valid('param').id);
+      return c.body(null, 204);
     },
   );
 

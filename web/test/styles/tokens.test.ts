@@ -1,0 +1,14 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+const tokens = readFileSync(
+  join(import.meta.dirname, '..', '..', 'src', 'styles', 'tokens.css'),
+  'utf8',
+);
+
+describe('Design tokens (GH-7 AC 10, UI draft §1)', () => {
+  it('declares the entry row’s text column width as the one new token', () => {
+    expect(tokens).toMatch(/--entry-text-min-width:\s*12rem;/);
+  });
+});

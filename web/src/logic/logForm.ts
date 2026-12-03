@@ -116,14 +116,14 @@ function parseWhole(typed: string, max: number): number | null {
   return value >= 1 && value <= max ? value : null;
 }
 
-// Today's local date at the typed HH:MM, or null for an incomplete time.
-function todayAt(typed: string, now: Date): Date | null {
+// The local date of `day` at the typed HH:MM, or null for an incomplete time.
+export function localTimeOn(typed: string, day: Date): Date | null {
   const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(typed);
   if (!match) return null;
   return new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
+    day.getFullYear(),
+    day.getMonth(),
+    day.getDate(),
     Number(match[1]),
     Number(match[2]),
   );
@@ -141,6 +141,36 @@ function timeChanged(values: LogFormValues, rule: LogTimeRule): boolean {
 
 // Unicode Cc: U+0000–U+001F and U+007F–U+009F (A32).
 const CONTROL_CHARACTER = /\p{Cc}/u;
+
+// The field checks and texts the log form and the entry edit form share
+// (GH-23 UI draft §3.4, GH-7 UI draft §3.5).
+export const EXERCISE_GONE_ERROR =
+  'This exercise no longer exists. Choose another one.';
+export const EXERCISE_ARCHIVED_ERROR =
+  'This exercise is archived. Choose another one.';
+export const TIME_FORMAT_ERROR = 'Enter a time as HH:MM, for example 09:30.';
+
+export function futureTimeError(now: Date): string {
+  return `Enter a time no later than now, ${clockValue(now)}.`;
+}
+
+export function amountError(typed: string): string | undefined {
+  return parseWhole(typed, MAX_AMOUNT) === null
+    ? `Enter a whole number from 1 to ${String(MAX_AMOUNT)}.`
+    : undefined;
+}
+
+export function setsError(typed: string): string | undefined {
+  return typed !== '' && parseWhole(typed, MAX_SETS) === null
+    ? `Enter a whole number from 1 to ${String(MAX_SETS)}, or leave it empty.`
+    : undefined;
+}
+
+export function noteError(typed: string): string | undefined {
+  return CONTROL_CHARACTER.test(typed)
+    ? 'Remove the tab or other control character.'
+    : undefined;
+}
 
 // The checks before sending, mirroring the API's (UI draft §3.4).
 // `timeIncomplete` is the browser's word that Time holds a partial value,
@@ -162,30 +192,27 @@ export function logFormErrors(
   const errors: LogFormErrors = {};
   const exercise = exercises.find(({ id }) => id === values.exerciseId);
   if (!exercise) {
-    errors.exerciseId = 'This exercise no longer exists. Choose another one.';
+    errors.exerciseId = EXERCISE_GONE_ERROR;
   } else if (!exercise.active) {
-    errors.exerciseId = 'This exercise is archived. Choose another one.';
+    errors.exerciseId = EXERCISE_ARCHIVED_ERROR;
   }
-  if (parseWhole(values.amount, MAX_AMOUNT) === null) {
-    errors.amount = `Enter a whole number from 1 to ${String(MAX_AMOUNT)}.`;
-  }
-  if (values.sets !== '' && parseWhole(values.sets, MAX_SETS) === null) {
-    errors.sets = `Enter a whole number from 1 to ${String(MAX_SETS)}, or leave it empty.`;
-  }
-  const at = todayAt(values.time, now);
+  const amount = amountError(values.amount);
+  if (amount) errors.amount = amount;
+  const sets = setsError(values.sets);
+  if (sets) errors.sets = sets;
+  const at = localTimeOn(values.time, now);
   if (timeIncomplete || (values.time !== '' && !at)) {
-    errors.time = 'Enter a time as HH:MM, for example 09:30.';
+    errors.time = TIME_FORMAT_ERROR;
   } else if (at && timeChanged(values, rule)) {
     if (at > now) {
-      errors.time = `Enter a time no later than now, ${clockValue(now)}.`;
+      errors.time = futureTimeError(now);
     } else if (rule.fireTime && at < minuteOf(rule.fireTime)) {
       const fired = clockValue(rule.fireTime);
       errors.time = `Enter ${fired} or later. The reminder came at ${fired}.`;
     }
   }
-  if (CONTROL_CHARACTER.test(values.note)) {
-    errors.note = 'Remove the tab or other control character.';
-  }
+  const note = noteError(values.note);
+  if (note) errors.note = note;
   return errors;
 }
 
@@ -202,7 +229,7 @@ export function newEntryFrom(
     amount: Number(values.amount),
   };
   if (values.sets !== '') entry.sets = Number(values.sets);
-  const at = timeChanged(values, rule) ? todayAt(values.time, now) : null;
+  const at = timeChanged(values, rule) ? localTimeOn(values.time, now) : null;
   if (at) {
     entry.at =
       rule.fireTime && at.getTime() === minuteOf(rule.fireTime).getTime()
@@ -234,26 +261,24 @@ const apiFields = new Map<string, { field: LogFormField; label: string }>([
   ['note', { field: 'note', label: 'Note' }],
 ]);
 
-// Where a failed log shows (UI draft §3.5). An invalid_request about the
-// entry's field shows at that field, its API path replaced by the label (Q13).
-// reminder_not_open is the caller's: it turns the form into a manual one.
-export function placeLogFailure(failure: LogFailure): PlacedLogError {
+// Where a failed write of an entry shows. An invalid_request about one of the
+// entry's fields shows at that field, its API path (matched by `fieldPath`,
+// the field's name then the rest of the message) replaced by the label (Q13).
+function placeEntryFailure(
+  failure: LogFailure,
+  action: 'log' | 'save',
+  fieldPath: RegExp,
+): PlacedLogError {
   if (failure.kind === 'daemon') {
     if (failure.code === 'unknown_exercise') {
-      return {
-        field: 'exerciseId',
-        text: 'This exercise no longer exists. Choose another one.',
-      };
+      return { field: 'exerciseId', text: EXERCISE_GONE_ERROR };
     }
     if (failure.code === 'exercise_archived') {
-      return {
-        field: 'exerciseId',
-        text: 'This exercise is archived. Choose another one.',
-      };
+      return { field: 'exerciseId', text: EXERCISE_ARCHIVED_ERROR };
     }
     if (failure.code === 'invalid_request') {
       const [, apiField = '', rest = ''] =
-        /^entries\.0\.(\w+)(.*)$/s.exec(failure.message) ?? [];
+        fieldPath.exec(failure.message) ?? [];
       const placed = apiFields.get(apiField);
       if (placed) {
         return {
@@ -263,7 +288,20 @@ export function placeLogFailure(failure: LogFailure): PlacedLogError {
       }
     }
   }
-  return { field: null, text: actionErrorText('log', failure) };
+  return { field: null, text: actionErrorText(action, failure) };
+}
+
+// Where a failed log shows (GH-23 UI draft §3.5); the daemon names the field
+// by its path in the request. reminder_not_open is the caller's: it turns the
+// form into a manual one.
+export function placeLogFailure(failure: LogFailure): PlacedLogError {
+  return placeEntryFailure(failure, 'log', /^entries\.0\.(\w+)(.*)$/s);
+}
+
+// Where a failed edit shows (GH-7 UI draft §3.5); the daemon names the field
+// first, then a space.
+export function placeEditFailure(failure: LogFailure): PlacedLogError {
+  return placeEntryFailure(failure, 'save', /^(\w+)( .*)$/s);
 }
 
 export function notOpenOfferText(reminder: Reminder, message: string): string {

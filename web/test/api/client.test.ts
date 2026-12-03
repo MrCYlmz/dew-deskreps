@@ -834,3 +834,248 @@ describe('createApiClient().logEntries (GH-23 AC 5, 6)', () => {
     },
   );
 });
+
+describe('createApiClient entry reads and writes (GH-7 AC 5, 7, 8)', () => {
+  const entry = {
+    id: NEW_ENTRY_ID,
+    exerciseId: PUSH_UPS_ID,
+    amount: 20,
+    sets: 2,
+    at: isoFromLocalTime(10, 35),
+    reminderId: OPEN_REMINDER_ID,
+    note: 'Slow tempo',
+  };
+  const page = { entries: [entry], total: 1 };
+  const getEntries = () =>
+    createApiClient().getEntries({
+      from: '2026-11-19',
+      to: '2026-11-19',
+      limit: 500,
+      offset: 0,
+    });
+  const updateEntry = () =>
+    createApiClient().updateEntry(NEW_ENTRY_ID, { amount: 25 });
+  const deleteEntry = () => createApiClient().deleteEntry(NEW_ENTRY_ID);
+
+  it("requests GET /api/entries with the day's dates, limit and offset and resolves with the parsed page", async () => {
+    const fetchMock = answeringJson(page);
+
+    await expect(getEntries()).resolves.toEqual(page);
+
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/entries');
+    expect(sent.method).toBe('GET');
+    expect(sent.query).toEqual({
+      from: '2026-11-19',
+      to: '2026-11-19',
+      limit: '500',
+      offset: '0',
+    });
+  });
+
+  it('asks for a later page with its offset', async () => {
+    const fetchMock = answeringJson(page);
+
+    await createApiClient().getEntries({
+      from: '2026-11-19',
+      to: '2026-11-19',
+      limit: 500,
+      offset: 500,
+    });
+
+    expect((await sentRequest(fetchMock)).query).toEqual({
+      from: '2026-11-19',
+      to: '2026-11-19',
+      limit: '500',
+      offset: '500',
+    });
+  });
+
+  it('sends an edit as PATCH /api/entries/:id with only the given fields and resolves with the stored entry', async () => {
+    const stored = { ...entry, amount: 25 };
+    const fetchMock = answeringJson(stored);
+
+    await expect(updateEntry()).resolves.toEqual(stored);
+
+    expect(await sentRequest(fetchMock)).toEqual({
+      path: `/api/entries/${NEW_ENTRY_ID}`,
+      query: {},
+      method: 'PATCH',
+      contentType: 'application/json',
+      body: '{"amount":25}',
+    });
+  });
+
+  it('sends cleared sets and note as null', async () => {
+    const fetchMock = answeringJson({ ...entry, sets: undefined });
+
+    await createApiClient().updateEntry(NEW_ENTRY_ID, {
+      sets: null,
+      note: null,
+    });
+
+    const sent = await sentRequest(fetchMock);
+    expect(JSON.parse(sent.body ?? 'null')).toEqual({ sets: null, note: null });
+  });
+
+  it('sends a delete as DELETE /api/entries/:id with {} and resolves on 204', async () => {
+    const fetchMock = answering(() => new Response(null, { status: 204 }));
+
+    await expect(deleteEntry()).resolves.toBeUndefined();
+
+    expect(await sentRequest(fetchMock)).toEqual({
+      path: `/api/entries/${NEW_ENTRY_ID}`,
+      query: {},
+      method: 'DELETE',
+      contentType: 'application/json',
+      body: '{}',
+    });
+  });
+
+  it.each([
+    {
+      write: 'updateEntry',
+      call: (id: string) => createApiClient().updateEntry(id, { amount: 25 }),
+    },
+    {
+      write: 'deleteEntry',
+      call: (id: string) => createApiClient().deleteEntry(id),
+    },
+  ])('$write puts the entry id into the path encoded', async ({ call }) => {
+    const fetchMock = answering(() => Response.json(entry, { status: 200 }));
+
+    await call('a/b?c').catch(() => undefined);
+
+    const [input] = fetchMock.mock.calls[0] ?? [];
+    const url =
+      input instanceof Request
+        ? input.url
+        : input instanceof URL
+          ? input.href
+          : (input ?? '');
+    expect(url.endsWith('/api/entries/a%2Fb%3Fc')).toBe(true);
+  });
+
+  it.each([
+    { case: 'the total is missing', body: { entries: [entry] } },
+    {
+      case: 'an entry lacks its time',
+      body: { entries: [{ ...entry, at: undefined }], total: 1 },
+    },
+    {
+      case: 'an amount is a string',
+      body: { entries: [{ ...entry, amount: '20' }], total: 1 },
+    },
+    { case: 'the total is a string', body: { entries: [entry], total: '1' } },
+  ])('rejects a page as unreadable when $case', async ({ body }) => {
+    answeringJson(body);
+
+    expect((await failureOf(getEntries())).failure).toEqual({
+      kind: 'unreadable',
+    });
+  });
+
+  it.each([
+    { case: 'the entry lacks its id', body: { ...entry, id: undefined } },
+    { case: 'the sets are a string', body: { ...entry, sets: '2' } },
+    { case: 'the entry is wrapped in another object', body: { entry } },
+  ])('rejects an edit answer as unreadable when $case', async ({ body }) => {
+    answeringJson(body);
+
+    expect((await failureOf(updateEntry())).failure).toEqual({
+      kind: 'unreadable',
+    });
+  });
+
+  it.each([
+    { call: getEntries, read: 'getEntries' },
+    { call: updateEntry, read: 'updateEntry' },
+  ])(
+    '$read rejects as unreadable when the body is not JSON',
+    async ({ call }) => {
+      answeringText('<html>Bad gateway</html>');
+
+      expect((await failureOf(call())).failure).toEqual({ kind: 'unreadable' });
+    },
+  );
+
+  it.each([
+    { call: getEntries, read: 'getEntries' },
+    { call: updateEntry, read: 'updateEntry' },
+    { call: deleteEntry, read: 'deleteEntry' },
+  ])(
+    '$read rejects as unreachable when the daemon cannot be reached',
+    async ({ call }) => {
+      vi.stubGlobal('fetch', () =>
+        Promise.reject(new TypeError('Failed to fetch')),
+      );
+
+      expect((await failureOf(call())).failure).toEqual({
+        kind: 'unreachable',
+      });
+    },
+  );
+
+  it.each([
+    { code: 'not_found', status: 404, message: 'No such entry' },
+    {
+      code: 'unknown_exercise',
+      status: 400,
+      message: 'exerciseId names no exercise',
+    },
+    {
+      code: 'exercise_archived',
+      status: 409,
+      message: 'The exercise is archived',
+    },
+    {
+      code: 'invalid_request',
+      status: 400,
+      message: 'at must not be in the future',
+    },
+    {
+      code: 'storage_error',
+      status: 500,
+      message: 'The data could not be saved; nothing changed',
+    },
+  ] as const)(
+    "rejects an edit with the daemon's $code and message",
+    async ({ code, status, message }) => {
+      answeringJson({ error: { code, message } }, status);
+
+      expect((await failureOf(updateEntry())).failure).toEqual({
+        kind: 'daemon',
+        code,
+        message,
+      });
+    },
+  );
+
+  it.each([
+    { code: 'not_found', status: 404, message: 'No such entry' },
+    {
+      code: 'storage_error',
+      status: 500,
+      message: 'The data could not be saved; nothing changed',
+    },
+  ] as const)(
+    "rejects a delete with the daemon's $code and message",
+    async ({ code, status, message }) => {
+      answeringJson({ error: { code, message } }, status);
+
+      expect((await failureOf(deleteEntry())).failure).toEqual({
+        kind: 'daemon',
+        code,
+        message,
+      });
+    },
+  );
+
+  it('rejects a delete whose error status has no error body as unreadable', async () => {
+    answeringText('<html>Bad gateway</html>', 502);
+
+    expect((await failureOf(deleteEntry())).failure).toEqual({
+      kind: 'unreadable',
+    });
+  });
+});
