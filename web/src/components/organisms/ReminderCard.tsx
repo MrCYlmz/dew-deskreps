@@ -6,6 +6,7 @@ import {
   useState,
 } from 'preact/hooks';
 import type { SkipRequest } from '../../../../src/api/contract';
+import type { DeferredWait } from '../../logic/meetingStatus';
 import { skipRequestFrom } from '../../logic/skipRequest';
 import { Alert } from '../atoms/Alert';
 import { Button } from '../atoms/Button';
@@ -15,6 +16,8 @@ interface ReminderCardProps {
   status: 'pending' | 'snoozed' | 'deferred';
   // Local time the snooze ends, as shown ("10:55", "00:05 tomorrow").
   snoozedUntil: string | undefined;
+  // What a deferred reminder waits for; the heading says it.
+  deferredWait: DeferredWait;
   // Null without a usable suggestion: then there is nothing to log (FR-8).
   suggestion: string | null;
   snoozeMinutes: number;
@@ -27,9 +30,16 @@ interface ReminderCardProps {
   onLogOther: () => void;
 }
 
+const deferredHeadings: Record<DeferredWait, string> = {
+  meeting: 'Waiting for your meeting to end',
+  resume: 'Back shortly: your meeting ended',
+  pause: 'Back after the pause: your meeting ended',
+};
+
 function headingOf(
   status: ReminderCardProps['status'],
   snoozedUntil: string | undefined,
+  deferredWait: DeferredWait,
 ): string {
   switch (status) {
     case 'pending':
@@ -37,13 +47,14 @@ function headingOf(
     case 'snoozed':
       return snoozedUntil ? `Snoozed until ${snoozedUntil}` : 'Snoozed';
     case 'deferred':
-      return 'Waiting for your meeting to end';
+      return deferredHeadings[deferredWait];
   }
 }
 
 export function ReminderCard({
   status,
   snoozedUntil,
+  deferredWait,
   suggestion,
   snoozeMinutes,
   skipReasons,
@@ -89,7 +100,7 @@ export function ReminderCard({
         aria-busy={busy ? 'true' : undefined}
       >
         <h2 class="reminder-card__heading" id={headingId} tabindex={-1}>
-          {headingOf(status, snoozedUntil)}
+          {headingOf(status, snoozedUntil, deferredWait)}
         </h2>
         {suggestion ? (
           <p class={pending ? 'suggestion suggestion--display' : 'suggestion'}>

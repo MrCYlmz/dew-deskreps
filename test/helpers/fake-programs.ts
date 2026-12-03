@@ -9,7 +9,8 @@ import type {
   RunProgram,
 } from '../../src/notify/programs.js';
 
-// Stands in for starting external programs (notify-send, pw-play, paplay), so
+// Stands in for starting external programs (notify-send, pw-play, paplay,
+// pactl), so
 // no test runs a real one (GH-4 AC 19). Each start is recorded with its
 // arguments and options; a program runs until the test ends it, a signal
 // ends it, or `respond` answers it at once.
@@ -94,11 +95,24 @@ export function answersVersion(version: string): Respond {
       : undefined;
 }
 
+// `pactl -f json list source-outputs` answers at once with `output` (GH-12);
+// every other program is answered by `respond`.
+export function answersPactl(
+  output: string,
+  respond: Respond = answersVersion('0.8.3'),
+): Respond {
+  return (file, args) =>
+    basename(file) === 'pactl'
+      ? { kind: 'exited', code: 0, stdout: output }
+      : respond(file, args);
+}
+
 export class FakePrograms {
   readonly started: StartedProgram[] = [];
   readonly #respond: Respond;
 
-  constructor(respond: Respond = answersVersion('0.8.3')) {
+  // By default notify-send is 0.8.3 and nothing captures the microphone.
+  constructor(respond: Respond = answersPactl('[]')) {
     this.#respond = respond;
   }
 

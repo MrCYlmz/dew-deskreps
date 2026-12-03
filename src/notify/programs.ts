@@ -1,34 +1,22 @@
 import { spawn } from 'node:child_process';
 
-import { MAX_CHILD_OUTPUT_BYTES } from '../config.js';
+import { CHILD_KILL_GRACE_MS, MAX_CHILD_OUTPUT_BYTES } from '../config.js';
+import type {
+  ProgramExit,
+  ProgramRun,
+  RunProgram,
+  StopSignal,
+} from '../domain/ports.js';
+
+export type {
+  ProgramExit,
+  ProgramOptions,
+  ProgramRun,
+  RunProgram,
+} from '../domain/ports.js';
 
 // The one place that starts external programs (SPEC §5, SR-8): an argument
 // array, never a shell.
-
-export interface ProgramOptions {
-  // Kills the program with SIGTERM once it has run this long.
-  timeoutMs?: number;
-  // Added to the environment the daemon passes on.
-  env?: Record<string, string>;
-}
-
-export type ProgramExit =
-  | { kind: 'exited'; code: number; stdout: string }
-  | { kind: 'signalled'; signal: NodeJS.Signals; stdout: string }
-  // The program could not be started, e.g. ENOENT or EACCES.
-  | { kind: 'failed'; message: string };
-
-export interface ProgramRun {
-  // Never rejects.
-  readonly exit: Promise<ProgramExit>;
-  kill(signal: NodeJS.Signals): void;
-}
-
-export type RunProgram = (
-  file: string,
-  args: readonly string[],
-  options?: ProgramOptions,
-) => ProgramRun;
 
 export const runProgram: RunProgram = (file, args, options = {}) => {
   const child = spawn(file, args, {
@@ -36,6 +24,18 @@ export const runProgram: RunProgram = (file, args, options = {}) => {
     env: { ...process.env, ...options.env },
     ...(options.timeoutMs !== undefined && { timeout: options.timeoutMs }),
   });
+  // Security L1 (GH-12): a program that ignores the timeout's SIGTERM would
+  // never settle its exit, so it gets SIGKILL once the grace has passed.
+  if (options.timeoutMs !== undefined) {
+    const killAt = AbortSignal.timeout(options.timeoutMs + CHILD_KILL_GRACE_MS);
+    const kill = () => {
+      child.kill('SIGKILL');
+    };
+    killAt.addEventListener('abort', kill, { once: true });
+    child.once('close', () => {
+      killAt.removeEventListener('abort', kill);
+    });
+  }
   const chunks: Buffer[] = [];
   let kept = 0;
   // Output past the cap is read and dropped, so the child never blocks on a
@@ -94,7 +94,7 @@ export function groupPrograms(run: RunProgram): ProgramGroup {
   const running = new Set<ProgramRun>();
   let stopped = false;
 
-  function signalAll(signal: NodeJS.Signals): Promise<void> {
+  function signalAll(signal: StopSignal): Promise<void> {
     const exits = [...running].map((program) => {
       program.kill(signal);
       return program.exit;

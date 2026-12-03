@@ -7,11 +7,18 @@ import {
   type HistoryPage,
   type HistoryWindow,
 } from '../domain/history.js';
+import {
+  meetingAfterCheck,
+  meetingEnd,
+  refireTime,
+  type Meeting,
+} from '../domain/meetings.js';
 import type {
   ChangeKind,
   Clock,
   LiveUpdates,
   Logger,
+  MeetingCheck,
   NotificationAction,
   Notifier,
   OpenNotification,
@@ -74,6 +81,8 @@ export interface ReminderState {
   openReminder: Reminder | undefined;
   nextDueAt: Date | undefined;
   pausedUntil: Date | undefined;
+  // SPEC §6: since the first busy check, the release time included.
+  meeting: { since: Date } | undefined;
   suggestion: Suggestion | undefined;
   warnings: ServiceWarning[];
 }
@@ -139,6 +148,8 @@ export interface ReminderService {
   // Runs after each manual resume and each resume at `until`, once the
   // resume's changes are made; not when a long sleep ends a pause.
   onResumed(listener: () => void): void;
+  // A meeting source's check at clock.now() (SPEC §6, MR-2, MR-6).
+  meetingCheck(check: MeetingCheck): Promise<void>;
   // FR-27: every open reminder becomes missed at `at`, in one write.
   markOpenRemindersMissed(at: Date): Promise<void>;
   // The daemon's stop has begun: no notification is shown and no
@@ -200,6 +211,10 @@ export function createReminderService({
   let fired: Reminder | undefined;
   let nagged: Reminder | undefined;
   let stopping = false;
+  let meeting: Meeting | undefined;
+  // MR-2: a deferred reminder re-fires only after a meeting end this process
+  // has seen.
+  let lastMeetingEnd: Date | undefined;
 
   function current(): DataFile {
     return unwritten ?? repository.data();
@@ -503,6 +518,7 @@ export function createReminderService({
           ? dueAt()
           : undefined,
       pausedUntil,
+      meeting: meeting === undefined ? undefined : { since: meeting.since },
       suggestion: placeholderSuggestion(data.exercises, data.reminders),
       warnings: [
         ...(limited ? (['data_limit_reached'] as const) : []),
@@ -523,16 +539,69 @@ export function createReminderService({
   }
 
   // FR-4, A5: at resume an open pending reminder re-fires, and so does a
-  // snoozed one whose snooze ran out; undefined when nothing changes.
+  // snoozed one whose snooze ran out or a deferred one whose re-fire time has
+  // come (MR-2), each deferred instead during a meeting (MR-7); undefined
+  // when nothing changes.
   function resumedReminder(data: DataFile, now: Date): Reminder | undefined {
     const open = openReminderOf(data.reminders);
-    if (
-      open === undefined ||
-      (open.status !== 'pending' && !snoozeRanOut(open, now))
-    ) {
+    if (open === undefined) return undefined;
+    if (open.status === 'deferred') {
+      return refireDue(now) ? refired(open, now) : undefined;
+    }
+    if (open.status !== 'pending' && !snoozeRanOut(open, now)) {
       return undefined;
     }
-    return refired(open, now);
+    return firedOrDeferred(open, now);
+  }
+
+  // MR-7: busy is checked again at every fire.
+  function firedOrDeferred(reminder: Reminder, now: Date): Reminder {
+    return meeting === undefined ? refired(reminder, now) : deferred(reminder);
+  }
+
+  // MR-2
+  function refireDue(now: Date): boolean {
+    return (
+      meeting === undefined &&
+      lastMeetingEnd !== undefined &&
+      now >= refireTime(lastMeetingEnd, config().meetings.resumeDelayMinutes)
+    );
+  }
+
+  // After a fire or its deferral is stored: a fired reminder is notified
+  // once the step ends.
+  function followFire(next: Reminder): void {
+    if (next.status === 'deferred') {
+      logger.info(`reminder ${next.id} deferred because of a meeting`);
+    } else {
+      if (firedWith?.reminderId !== next.id) {
+        firedWith = { reminderId: next.id, values: configuredValues() };
+      }
+      fired = next;
+    }
+    events.changed('reminders');
+  }
+
+  // MR-2: the meeting ends once the release has lasted releaseMinutes,
+  // whether a tick or a check notices it.
+  function followMeeting(now: Date): void {
+    if (meeting === undefined) return;
+    const end = meetingEnd(meeting, config().meetings.mic.releaseMinutes);
+    if (end === undefined || now < end) return;
+    meeting = undefined;
+    lastMeetingEnd = end;
+    logger.info('meeting ended');
+  }
+
+  // MR-6: during a pause the pause rules win (FR-4); the resume checks again.
+  async function deferPending(): Promise<void> {
+    if (pausedUntil !== undefined) return;
+    const data = current();
+    const open = openReminderOf(data.reminders);
+    if (open?.status !== 'pending') return;
+    const next = deferred(open);
+    await writeTransition(withReminder(data, next));
+    followFire(next);
   }
 
   // FR-4: the interval restarts at the resume.
@@ -647,6 +716,8 @@ export function createReminderService({
       tickDay = day;
       newDay = true;
     }
+    // SPEC §6: meeting tracking goes on while paused.
+    followMeeting(now);
     if (pausedUntil !== undefined) {
       // FR-4: nothing fires while paused; reaching `until` resumes.
       if (now < pausedUntil) return;
@@ -654,8 +725,7 @@ export function createReminderService({
       const refire = resumedReminder(data, now);
       if (refire !== undefined) {
         await writeTransition(withReminder(data, refire));
-        fired = refire;
-        events.changed('reminders');
+        followFire(refire);
       }
       resumed(now);
       return;
@@ -665,10 +735,13 @@ export function createReminderService({
     const open = openReminderOf(data.reminders);
     if (open !== undefined) {
       if (snoozeRanOut(open, now)) {
+        const refire = firedOrDeferred(open, now);
+        await writeTransition(withReminder(data, refire));
+        followFire(refire);
+      } else if (open.status === 'deferred' && refireDue(now)) {
         const refire = refired(open, now);
         await writeTransition(withReminder(data, refire));
-        fired = refire;
-        events.changed('reminders');
+        followFire(refire);
       } else if (open.status === 'pending') {
         await nagOrMarkMissed(data, open, now);
       }
@@ -683,23 +756,33 @@ export function createReminderService({
     }
     reminderLimitHit = false;
     const suggestion = placeholderSuggestion(data.exercises, data.reminders);
-    const created: Reminder = {
+    const scheduled = {
       id: randomUUID(),
       scheduledFor: due.toISOString(),
-      fireTime: now.toISOString(),
-      firedAt: now.toISOString(),
-      status: 'pending',
       snoozeCount: 0,
       nagCount: 0,
       ...(suggestion !== undefined && { suggestion }),
     };
-    firedWith = { reminderId: created.id, values: configuredValues() };
+    // MR-1: one due during a meeting is created deferred and has not fired.
+    const created: Reminder =
+      meeting === undefined
+        ? {
+            ...scheduled,
+            fireTime: now.toISOString(),
+            firedAt: now.toISOString(),
+            status: 'pending',
+          }
+        : {
+            ...scheduled,
+            fireTime: scheduled.scheduledFor,
+            status: 'deferred',
+            deferredBecause: 'meeting',
+          };
     await writeTransition({
       ...data,
       reminders: [...data.reminders, created],
     });
-    fired = created;
-    events.changed('reminders');
+    followFire(created);
   }
 
   // FR-12, FR-28: a nag is due nagRepeatMinutes after the later of firedAt
@@ -754,6 +837,7 @@ export function createReminderService({
         }
         // FR-5, A6, A26: a long sleep is handled like a restart; the pause
         // ends without the resume steps.
+        followMeeting(now);
         pausedUntil = undefined;
         if (await markMissed(now)) events.changed('reminders');
         closedOpenReminder(now);
@@ -877,14 +961,29 @@ export function createReminderService({
           throw new RequestRefused('not_paused', 'Reminders are not paused');
         }
         const now = clock.now();
+        // A meeting whose release ran out since the last tick has ended.
+        followMeeting(now);
         const data = current();
         const refire = resumedReminder(data, now);
         if (refire !== undefined) {
           await writeRequest(withReminder(data, refire));
-          fired = refire;
-          events.changed('reminders');
+          followFire(refire);
         }
         resumed(now);
+      }),
+
+    meetingCheck: (check) =>
+      serialized(async () => {
+        const now = clock.now();
+        // A release that ran out before this check ends that meeting first.
+        followMeeting(now);
+        const started = meeting === undefined && check.busy;
+        meeting = meetingAfterCheck(meeting, check, now);
+        if (started) {
+          logger.info(`meeting started (mic: ${check.reason})`);
+          await deferPending();
+        }
+        followMeeting(now);
       }),
 
     changeData: (kind, change) =>
@@ -957,17 +1056,30 @@ function withoutSnoozedUntil(reminder: Reminder): Reminder {
   return copy;
 }
 
-// FR-28: a re-fire keeps scheduledFor, fireTime and the suggestion.
+// FR-28: a re-fire keeps scheduledFor, fireTime and the suggestion; it is
+// no longer deferred.
 function refired(reminder: Reminder, now: Date): Reminder {
+  const copy = { ...withoutSnoozedUntil(reminder) };
+  delete copy.deferredBecause;
   return {
-    ...withoutSnoozedUntil(reminder),
+    ...copy,
     status: 'pending',
     firedAt: now.toISOString(),
     nagCount: 0,
   };
 }
 
-// FR-27, FR-28: snoozedUntil goes with the snoozed status.
+// MR-1, MR-6, MR-7; snoozedUntil goes with the snoozed status (§3.1).
+function deferred(reminder: Reminder): Reminder {
+  return {
+    ...withoutSnoozedUntil(reminder),
+    status: 'deferred',
+    deferredBecause: 'meeting',
+  };
+}
+
+// FR-27, FR-28: snoozedUntil goes with the snoozed status; deferredBecause
+// stays, as it records why the reminder never fired.
 function missed(reminder: Reminder, at: Date): Reminder {
   return {
     ...withoutSnoozedUntil(reminder),

@@ -77,3 +77,45 @@ export interface SoundPlayer {
   // The nag sound (FR-12, SPEC §5); resolves and never rejects the same way.
   playNag(): Promise<void>;
 }
+
+// Starts an external program with an argument array, never a shell (SPEC §5,
+// SR-8). Only the adapters in src/notify/ and src/meetings/ run programs.
+export interface ProgramOptions {
+  // Kills the program with SIGTERM once it has run this long.
+  timeoutMs?: number;
+  // Added to the environment the daemon passes on.
+  env?: Record<string, string>;
+}
+
+// The signals the daemon sends: SIGINT at its stop (which also closes a
+// notification), SIGTERM at a timeout, SIGKILL for a program that ignores
+// either.
+export type StopSignal = 'SIGINT' | 'SIGTERM' | 'SIGKILL';
+
+export type ProgramExit =
+  | { kind: 'exited'; code: number; stdout: string }
+  // `signal` is whichever signal ended the program, its name as Node gives it.
+  | { kind: 'signalled'; signal: string; stdout: string }
+  // The program could not be started, e.g. ENOENT or EACCES.
+  | { kind: 'failed'; message: string };
+
+export interface ProgramRun {
+  // Never rejects.
+  readonly exit: Promise<ProgramExit>;
+  kill(signal: StopSignal): void;
+}
+
+export type RunProgram = (
+  file: string,
+  args: readonly string[],
+  options?: ProgramOptions,
+) => ProgramRun;
+
+// What a meeting source saw (SPEC §6): busy with the reason, or free. The
+// meeting rules decide what follows.
+export type MeetingCheck = { busy: true; reason: string } | { busy: false };
+
+export interface MeetingSource {
+  // Reports each check until the returned function is called.
+  start(report: (check: MeetingCheck) => Promise<void>): () => void;
+}

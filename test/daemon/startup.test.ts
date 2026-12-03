@@ -27,6 +27,7 @@ import {
   type Config,
 } from '../../src/config.js';
 import { runDaemon, type DaemonRun } from '../../src/daemon/startup.js';
+import type { ProgramExit } from '../../src/notify/programs.js';
 import { DataFileSchema, type DataFile } from '../../src/domain/types.js';
 import { instant, MINUTE, sessionStart } from '../helpers/app.js';
 import {
@@ -40,6 +41,7 @@ import {
 import { FakeClock } from '../helpers/fake-clock.js';
 import { FakeProcess } from '../helpers/fake-process.js';
 import {
+  answersPactl,
   answersVersion,
   FakePrograms,
   onlyOne,
@@ -88,7 +90,7 @@ interface Folders {
   root: string;
   dataDir: string;
   stateDir: string;
-  // Holds notify-send, pw-play and paplay; the default PATH of a run.
+  // Holds notify-send, pw-play, paplay and pactl; the default PATH of a run.
   toolsDir: string;
 }
 
@@ -145,7 +147,7 @@ async function folders(): Promise<Folders> {
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   const toolsDir = join(root, 'bin');
   await mkdir(toolsDir, { mode: 0o700 });
-  for (const tool of ['notify-send', 'pw-play', 'paplay']) {
+  for (const tool of ['notify-send', 'pw-play', 'paplay', 'pactl']) {
     await executable(join(toolsDir, tool));
   }
   return {
@@ -1177,7 +1179,7 @@ describe('desktop notifications and sound (GH-4)', () => {
   test('a missing notify-send adds notify_send_missing; the reminder still fires with sound and no notification is attempted (AC 5)', async () => {
     const where = await folders();
     await withExercise(where);
-    const toolPath = await toolsOnly(where, 'pw-play');
+    const toolPath = await toolsOnly(where, 'pw-play', 'pactl');
     const started = await startLoaded(where, { toolPath });
     expect(await warningCodes(started.port)).toEqual(['notify_send_missing']);
     expect(
@@ -1200,7 +1202,7 @@ describe('desktop notifications and sound (GH-4)', () => {
     const where = await folders();
     await withExercise(where);
     const started = await startLoaded(where, {
-      programs: new FakePrograms(answersVersion('0.7.3')),
+      programs: new FakePrograms(answersPactl('[]', answersVersion('0.7.3'))),
     });
     expect(await warningCodes(started.port)).toEqual(['notify_send_too_old']);
 
@@ -1217,7 +1219,7 @@ describe('desktop notifications and sound (GH-4)', () => {
   test('missing both sound players adds sound_player_missing; the reminder fires with its notification and no sound (AC 5)', async () => {
     const where = await folders();
     await withExercise(where);
-    const toolPath = await toolsOnly(where, 'notify-send');
+    const toolPath = await toolsOnly(where, 'notify-send', 'pactl');
     const started = await startLoaded(where, { toolPath });
     expect(await warningCodes(started.port)).toEqual(['sound_player_missing']);
 
@@ -1429,7 +1431,7 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
       const programs = new FakePrograms((file, args) =>
         args.includes('--wait')
           ? { kind: 'exited', code: 1, stdout: '' }
-          : answersVersion('0.8.3')(file, args),
+          : answersPactl('[]')(file, args),
       );
       const started = await firedDaemon({ programs });
 
@@ -1516,7 +1518,7 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
       const programs = new FakePrograms((file, args) =>
         args.includes('--wait')
           ? { kind: 'exited', code: 1, stdout: '' }
-          : answersVersion('0.8.3')(file, args),
+          : answersPactl('[]')(file, args),
       );
       const started = await firedDaemon({ programs });
       await programs.until(() => programs.sounds().length >= 1);
@@ -1533,7 +1535,7 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
       const programs = new FakePrograms((file, args) =>
         file.endsWith('/pw-play')
           ? { kind: 'exited', code: 1, stdout: '' }
-          : answersVersion('0.8.3')(file, args),
+          : answersPactl('[]')(file, args),
       );
       const root = await makeTempDir();
       roots.push(root);
@@ -1545,5 +1547,191 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
       expect(onlyOne(programs.sounds()).args.at(-1)).toBe(soundFile);
       expect(await warningsBesidesNoTab(started.port)).toEqual([]);
     });
+  });
+});
+
+// GH-12 ACs 3–6 (SPEC §5, §6, SR-10, A42): pactl looked up at startup and
+// polled by the mic source, its warnings in the state with the UI draft's
+// messages, and a meeting deferring the first reminder. pactl is a fake
+// program answering with the spike's outputs.
+
+describe('meeting detection (GH-12)', () => {
+  const PACTL_MISSING_MESSAGE =
+    'pactl was not found; meetings are not detected, so reminders can fire during calls. Install pulseaudio-utils for meeting detection';
+  const MIC_CHECK_FAILED_MESSAGE =
+    'The microphone check failed; meeting detection keeps its last result until a check succeeds. The daemon log names the reason';
+  // SPEC §3.2 default.
+  const POLL_MS = 30_000;
+
+  function pactlFixture(name: string): Promise<string> {
+    return readFile(
+      join(import.meta.dirname, '../helpers/pactl', `${name}.json`),
+      'utf8',
+    );
+  }
+
+  // pactl answers with whatever `answer` holds at the time of the poll.
+  function micPrograms(first: ProgramExit) {
+    let answer = first;
+    const programs = new FakePrograms((file, args) =>
+      file.endsWith('/pactl') ? answer : answersPactl('[]')(file, args),
+    );
+    return {
+      programs,
+      answerWith: (next: ProgramExit) => {
+        answer = next;
+      },
+    };
+  }
+
+  async function stateOf(port: number): Promise<StateResponse> {
+    const response = await fetch(url(port, '/api/state'));
+    expect(response.status).toBe(200);
+    return StateResponseSchema.parse(await response.json());
+  }
+
+  async function warningsOf(port: number) {
+    return (await stateOf(port)).warnings.filter(
+      ({ code }) => code !== 'no_tab_connected',
+    );
+  }
+
+  async function withoutPactl(where: Folders): Promise<string> {
+    const dir = join(where.root, 'no-pactl-bin');
+    await mkdir(dir, { mode: 0o700 });
+    for (const tool of ['notify-send', 'pw-play', 'paplay']) {
+      await executable(join(dir, tool));
+    }
+    return dir;
+  }
+
+  const MIC_DISABLED: Config = {
+    ...DEFAULT_CONFIG,
+    meetings: {
+      ...DEFAULT_CONFIG.meetings,
+      mic: { ...DEFAULT_CONFIG.meetings.mic, enabled: false },
+    },
+  };
+
+  test('polls pactl by the absolute path found in PATH, every 30 s, with -f json list source-outputs and the 5 s timeout (AC 3, SR-10)', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+
+    await started.clock.runFor(3 * POLL_MS);
+    await settle();
+
+    const polls = started.programs.named('pactl');
+    expect(polls).toHaveLength(3);
+    for (const poll of polls) {
+      expect(poll.file).toBe(join(where.toolsDir, 'pactl'));
+      expect(poll.args).toEqual(['-f', 'json', 'list', 'source-outputs']);
+      expect(poll.options.timeoutMs).toBe(5_000);
+    }
+  });
+
+  test('a missing pactl adds pactl_missing with the UI draft message and polls nothing (AC 4)', async () => {
+    const where = await folders();
+    const toolPath = await withoutPactl(where);
+    const started = await startLoaded(where, { toolPath });
+
+    await started.clock.runFor(3 * POLL_MS);
+    await settle();
+
+    expect(await warningsOf(started.port)).toEqual([
+      { code: 'pactl_missing', message: PACTL_MISSING_MESSAGE },
+    ]);
+    expect(started.programs.named('pactl')).toEqual([]);
+    expect((await stateOf(started.port)).meeting.inMeeting).toBe(false);
+  });
+
+  test('a missing pactl adds no warning while mic.enabled is false (amended AC 4)', async () => {
+    const where = await folders();
+    const toolPath = await withoutPactl(where);
+    const started = await startLoaded(where, {
+      toolPath,
+      config: MIC_DISABLED,
+    });
+
+    expect(await warningsOf(started.port)).toEqual([]);
+  });
+
+  test('with mic.enabled false pactl is never run (AC 3)', async () => {
+    const where = await folders();
+    const started = await startLoaded(where, { config: MIC_DISABLED });
+
+    await started.clock.runFor(5 * POLL_MS);
+    await settle();
+
+    expect(started.programs.named('pactl')).toEqual([]);
+  });
+
+  test('a busy poll puts the state in a meeting since that poll, source mic (AC 5)', async () => {
+    const where = await folders();
+    const busy = await pactlFixture('chrome-unmuted');
+    const { programs } = micPrograms({ kind: 'exited', code: 0, stdout: busy });
+    const started = await startLoaded(where, { programs });
+
+    await started.clock.runFor(POLL_MS);
+    await settle();
+
+    const { meeting } = await stateOf(started.port);
+    expect(meeting.inMeeting).toBe(true);
+    expect(instant(meeting.since ?? undefined)).toBe(
+      sessionStart.getTime() + POLL_MS,
+    );
+    expect(meeting.source).toBe('mic');
+  });
+
+  test('a failing poll adds mic_check_failed with the UI draft message; the next successful poll clears it (AC 4, A42)', async () => {
+    const where = await folders();
+    const { programs, answerWith } = micPrograms({
+      kind: 'exited',
+      code: 1,
+      stdout: '',
+    });
+    const started = await startLoaded(where, { programs });
+
+    await started.clock.runFor(POLL_MS);
+    await settle();
+    expect(await warningsOf(started.port)).toEqual([
+      { code: 'mic_check_failed', message: MIC_CHECK_FAILED_MESSAGE },
+    ]);
+
+    answerWith({ kind: 'exited', code: 0, stdout: '[]' });
+    await started.clock.runFor(POLL_MS);
+    await settle();
+    expect(await warningsOf(started.port)).toEqual([]);
+  });
+
+  test('a reminder due during a meeting is deferred: no notification and no sound is started (AC 6, MR-1)', async () => {
+    const where = await folders();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [exercise()] }));
+    const busy = await pactlFixture('firefox-unmuted');
+    const { programs } = micPrograms({ kind: 'exited', code: 0, stdout: busy });
+    const started = await startLoaded(where, { programs });
+
+    await started.clock.runFor(60 * MINUTE);
+    await settle();
+
+    const { openReminder } = await stateOf(started.port);
+    expect(openReminder?.status).toBe('deferred');
+    expect(openReminder?.deferredBecause).toBe('meeting');
+    expect(programs.notifications()).toEqual([]);
+    expect(programs.sounds()).toEqual([]);
+  });
+
+  test('a meeting start is logged without the page title or other output values (AC 11, SR-19)', async () => {
+    const where = await folders();
+    const busy = await pactlFixture('firefox-unmuted');
+    const { programs } = micPrograms({ kind: 'exited', code: 0, stdout: busy });
+    const started = await startLoaded(where, { programs });
+
+    await started.clock.runFor(2 * POLL_MS);
+    await settle();
+
+    const text = started.logger.lines.map(({ message }) => message).join('\n');
+    for (const value of ['Meeting title', 'Microsoft Teams', '12345']) {
+      expect(text).not.toContain(value);
+    }
   });
 });

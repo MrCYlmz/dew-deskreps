@@ -334,6 +334,22 @@ body {
   font-weight: var(--font-weight-bold);
 }
 
+/* MeetingStatus (organism) */
+.meeting-status__text {
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-medium);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.meeting-status__lead {
+  font-weight: var(--font-weight-semibold);
+}
+
 /* SessionSummary (organism) */
 .session-summary {
   margin: 0;

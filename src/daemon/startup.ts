@@ -8,6 +8,7 @@ import {
 } from '../config.js';
 import { escapeControlCharacters } from '../domain/issues.js';
 import type { Clock, Logger, Repository } from '../domain/ports.js';
+import { createMicSource } from '../meetings/mic-source.js';
 import { createNotifier } from '../notify/notifier.js';
 import { groupPrograms, type RunProgram } from '../notify/programs.js';
 import { createSoundPlayer } from '../notify/sound.js';
@@ -49,8 +50,8 @@ export interface RunOptions {
   // Replaces the config's port for the bind only: tests bind port 0, which
   // the config refuses.
   listenPort?: number;
-  // Where notify-send and the sound players are looked up, and how they run
-  // (SPEC §5).
+  // Where notify-send, the sound players and pactl are looked up, and how
+  // they run (SPEC §5).
   tools: { path: string | undefined; run: RunProgram };
 }
 
@@ -66,7 +67,8 @@ interface Started {
   daemon: BoundDaemon;
   events: EventHub;
   repository: Repository;
-  stopScheduler: () => void;
+  // Stops the scheduler and the mic source.
+  stopTimers: () => void;
 }
 
 type StopReason =
@@ -221,6 +223,24 @@ async function run(
       sound,
       logger,
     });
+    const micSource = createMicSource({
+      pactl: tools.pactl,
+      run: programs.run,
+      clock,
+      config: () => config,
+      logger,
+      onWarningsChanged: () => {
+        events.stateChanged();
+      },
+    });
+    // AC 4 (GH-12): a missing pactl matters only while the mic source is on.
+    const pactlMissing =
+      tools.pactl === undefined && config.meetings.mic.enabled;
+    if (pactlMissing) {
+      logger.warn(
+        'pactl was not found in PATH; install pulseaudio-utils for meeting detection; reminders can fire during calls',
+      );
+    }
     beginStop = () => {
       reminders.beginStop();
     };
@@ -232,11 +252,27 @@ async function run(
       repository,
       reminders,
       events,
-      desktopWarnings: () => [...tools.warnings, ...sound.warnings()],
+      desktopWarnings: () => [
+        ...tools.warnings,
+        ...(pactlMissing ? (['pactl_missing'] as const) : []),
+        ...sound.warnings(),
+        ...micSource.warnings(),
+      ],
     });
     const stopScheduler = startScheduler({ clock, reminders, logger });
+    const stopMicSource = micSource.start((check) =>
+      reminders.meetingCheck(check),
+    );
     logger.info(`listening on http://127.0.0.1:${String(daemon.port)}`);
-    return { daemon, events, repository, stopScheduler };
+    return {
+      daemon,
+      events,
+      repository,
+      stopTimers: () => {
+        stopMicSource();
+        stopScheduler();
+      },
+    };
   }
 
   let started: Started;
@@ -258,9 +294,9 @@ async function run(
     return 1;
   }
 
-  const { daemon, events, repository, stopScheduler } = started;
+  const { daemon, events, repository, stopTimers } = started;
   const reason = await stopRequested.promise;
-  stopScheduler();
+  stopTimers();
   // AC 12: open event streams never end on their own and would hold the
   // server's close.
   events.close();

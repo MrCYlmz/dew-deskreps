@@ -2,6 +2,7 @@ import type { ComponentChildren } from 'preact';
 import { Alert } from '../../components/atoms/Alert';
 import { Announcer } from '../../components/atoms/Announcer';
 import { WarningList } from '../../components/molecules/WarningList';
+import { MeetingStatus } from '../../components/organisms/MeetingStatus';
 import { MissedReminders } from '../../components/organisms/MissedReminders';
 import { NextReminder } from '../../components/organisms/NextReminder';
 import { PauseControl } from '../../components/organisms/PauseControl';
@@ -14,6 +15,7 @@ import { TodayLayout } from '../../components/templates/TodayLayout';
 import { formatClockTime } from '../../logic/formatClockTime';
 import { formatDueTime } from '../../logic/formatDueTime';
 import { logFormHeading } from '../../logic/logForm';
+import { deferredWaitOf, meetingStatusDetail } from '../../logic/meetingStatus';
 import { usableSuggestionText } from '../../logic/suggestion';
 import { tabSignalOf } from '../../logic/tabSignal';
 import { useTabSignal } from '../useTabSignal';
@@ -92,6 +94,11 @@ function TodayContent({ viewModel }: { viewModel: TodayReady }) {
       warnings={
         state.warnings.length > 0 && <WarningList warnings={state.warnings} />
       }
+      meeting={
+        state.meeting.inMeeting && (
+          <MeetingStatus detail={meetingStatusDetail(state.meeting, now)} />
+        )
+      }
       cardPlaceKey={
         open
           ? `card ${open.id} ${open.status} ${open.snoozedUntil ?? ''}`
@@ -107,6 +114,7 @@ function TodayContent({ viewModel }: { viewModel: TodayReady }) {
             snoozedUntil={
               open.snoozedUntil && formatDueTime(open.snoozedUntil, now)
             }
+            deferredWait={deferredWaitOf(open.deferredBecause, state)}
             suggestion={usableSuggestionText(open.suggestion, exercises)}
             snoozeMinutes={config.snoozeMinutes}
             skipReasons={config.skipReasons}

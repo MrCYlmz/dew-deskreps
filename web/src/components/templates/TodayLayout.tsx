@@ -5,6 +5,8 @@ import { useFocusOnChange } from '../useFocusOnChange';
 interface TodayLayoutProps {
   alerts: ComponentChildren;
   warnings: ComponentChildren;
+  // The meeting status, or nothing while not in a meeting.
+  meeting: ComponentChildren;
   // The reminder card, the next reminder time, or nothing while paused.
   cardPlace: ComponentChildren;
   // Changes whenever the card place shows something else.
@@ -21,6 +23,7 @@ const FOCUS_TARGET = '[tabindex="-1"]';
 export function TodayLayout({
   alerts,
   warnings,
+  meeting,
   cardPlace,
   cardPlaceKey,
   log,
@@ -43,6 +46,7 @@ export function TodayLayout({
     <>
       {alerts}
       {warnings}
+      {meeting}
       <div ref={cardPlaceRef} class="today-layout__card-place">
         {cardPlace}
       </div>

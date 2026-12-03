@@ -95,6 +95,10 @@ const WARNING_MESSAGES = {
     'Neither pw-play nor paplay was found; reminders play no sound',
   sound_file_unusable:
     'The configured sound file cannot be played; the bundled sound plays instead',
+  pactl_missing:
+    'pactl was not found; meetings are not detected, so reminders can fire during calls. Install pulseaudio-utils for meeting detection',
+  mic_check_failed:
+    'The microphone check failed; meeting detection keeps its last result until a check succeeds. The daemon log names the reason',
 } satisfies Partial<Record<WarningCode, string>>;
 
 export type RaisedWarning = keyof typeof WARNING_MESSAGES;
@@ -114,7 +118,15 @@ export function stateResponse(
       state.pausedUntil === undefined
         ? null
         : { until: state.pausedUntil.toISOString() },
-    meeting: { inMeeting: false, since: null, source: null },
+    // The mic is the MVP's one meeting source (SPEC §6).
+    meeting:
+      state.meeting === undefined
+        ? { inMeeting: false, since: null, source: null }
+        : {
+            inMeeting: true,
+            since: state.meeting.since.toISOString(),
+            source: 'mic',
+          },
     suggestion:
       state.suggestion === undefined
         ? null

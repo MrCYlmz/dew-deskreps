@@ -15,6 +15,8 @@ npm ci
 
 To add or update a dependency, run `npm install <pkg>`; `.npmrc` makes npm refuse any version published less than 3 days ago.
 
+Meeting detection needs `pactl` (on Ubuntu and Debian the package `pulseaudio-utils`: `sudo apt install pulseaudio-utils`). It works with PipeWire (through `pipewire-pulse`) and with PulseAudio. Without `pactl` the daemon cannot see a call, so reminders also fire during meetings, and the state shows the warning `pactl_missing`.
+
 ## Run in dev
 
 ```sh
