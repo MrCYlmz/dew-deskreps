@@ -1,4 +1,4 @@
-import { act, cleanup, screen, within } from '@testing-library/preact';
+import { act, cleanup, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Reminder, StateResponse } from '../../../../src/api/contract';
 import { fakeDaemon } from '../../helpers/fakeApiClient';
@@ -379,7 +379,7 @@ describe('Deferred card heading next to the meeting (AC 12, MR-2, FR-4; UI draft
 
     const card = cardRegion('Waiting for your meeting to end');
     expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
-    expect(cardButtonNames(card)).toEqual(['Done', 'Skip']);
+    expect(cardButtonNames(card)).toEqual(['Done', 'Skip', 'Log other…']);
     expect(meetingLineText()).toBe('In meeting since 13:02 · source: mic');
   });
 
@@ -396,7 +396,7 @@ describe('Deferred card heading next to the meeting (AC 12, MR-2, FR-4; UI draft
 
     expect(
       cardButtonNames(cardRegion('Waiting for your meeting to end')),
-    ).toEqual(['Done', 'Skip']);
+    ).toEqual(['Done', 'Skip', 'Log other…']);
   });
 
   it('reads "Back shortly: your meeting ended" once the meeting has ended and nothing is paused', async () => {
@@ -412,7 +412,7 @@ describe('Deferred card heading next to the meeting (AC 12, MR-2, FR-4; UI draft
 
     const card = cardRegion('Back shortly: your meeting ended');
     expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
-    expect(cardButtonNames(card)).toEqual(['Done', 'Skip']);
+    expect(cardButtonNames(card)).toEqual(['Done', 'Skip', 'Log other…']);
     expectNoMeetingStatus();
   });
 
@@ -429,7 +429,7 @@ describe('Deferred card heading next to the meeting (AC 12, MR-2, FR-4; UI draft
     );
 
     const card = cardRegion('Back after the pause: your meeting ended');
-    expect(cardButtonNames(card)).toEqual(['Done', 'Skip']);
+    expect(cardButtonNames(card)).toEqual(['Done', 'Skip', 'Log other…']);
     expectNoMeetingStatus();
   });
 
@@ -446,7 +446,7 @@ describe('Deferred card heading next to the meeting (AC 12, MR-2, FR-4; UI draft
 
     expect(
       cardButtonNames(cardRegion('Waiting for your meeting to end')),
-    ).toEqual(['Done', 'Skip']);
+    ).toEqual(['Done', 'Skip', 'Log other…']);
   });
 
   it('switches to "Back shortly: your meeting ended" with the state event that ends the meeting, keeping focus on Done', async () => {
@@ -498,7 +498,7 @@ describe('Deferred card heading next to the meeting (AC 12, MR-2, FR-4; UI draft
 
     expect(
       cardButtonNames(cardRegion('Back after the pause: your meeting ended')),
-    ).toEqual(['Done', 'Skip']);
+    ).toEqual(['Done', 'Skip', 'Log other…']);
   });
 
   it('turns a pending card deferred, without Snooze, in the same state event that shows the meeting (MR-6)', async () => {
@@ -520,7 +520,7 @@ describe('Deferred card heading next to the meeting (AC 12, MR-2, FR-4; UI draft
     );
 
     const card = cardRegion('Waiting for your meeting to end');
-    expect(cardButtonNames(card)).toEqual(['Done', 'Skip']);
+    expect(cardButtonNames(card)).toEqual(['Done', 'Skip', 'Log other…']);
     expect(meetingLineText()).toBe('In meeting since 13:02 · source: mic');
     expect(
       within(card).getByRole('heading', {
@@ -528,6 +528,52 @@ describe('Deferred card heading next to the meeting (AC 12, MR-2, FR-4; UI draft
         name: 'Waiting for your meeting to end',
       }),
     ).toHaveFocus();
+  });
+
+  it('drops "(!)" from the tab title when a meeting start defers the pending card (MR-6)', async () => {
+    const daemon = fakeDaemon({
+      state: stateWith({ openReminder: reminderWith({}), nextDueAt: null }),
+    });
+    await renderToday(daemon);
+    await waitFor(() => {
+      expect(document.title).toBe('(!) DeskReps');
+    });
+
+    await daemon.sendState(
+      inMeetingAt1302({
+        openReminder: reminderWith(deferredReminder),
+        nextDueAt: null,
+      }),
+    );
+
+    expect(document.title).toBe('DeskReps');
+  });
+
+  it('keeps a snoozed card as it is when a meeting starts (MR-7)', async () => {
+    const snoozedUntil1340: Partial<Reminder> = {
+      status: 'snoozed',
+      snoozedUntil: isoFromLocalTime(13, 40),
+      snoozeCount: 1,
+    };
+    const daemon = fakeDaemon({
+      state: stateWith({
+        openReminder: reminderWith(snoozedUntil1340),
+        nextDueAt: null,
+      }),
+    });
+    await renderToday(daemon);
+
+    await daemon.sendState(
+      inMeetingAt1302({
+        openReminder: reminderWith(snoozedUntil1340),
+        nextDueAt: null,
+      }),
+    );
+
+    const card = cardRegion('Snoozed until 13:40');
+    expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
+    expect(cardButtonNames(card)).toEqual(['Done', 'Skip', 'Log other…']);
+    expect(meetingLineText()).toBe('In meeting since 13:02 · source: mic');
   });
 
   it('keeps a pending card as "Time to move" while paused in a meeting (FR-4)', async () => {
@@ -545,6 +591,7 @@ describe('Deferred card heading next to the meeting (AC 12, MR-2, FR-4; UI draft
       'Done',
       'Snooze 10 min',
       'Skip',
+      'Log other…',
     ]);
     expect(meetingLineText()).toBe('In meeting since 13:02 · source: mic');
   });
