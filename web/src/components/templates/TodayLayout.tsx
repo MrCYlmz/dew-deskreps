@@ -11,6 +11,8 @@ interface TodayLayoutProps {
   cardPlace: ComponentChildren;
   // Changes whenever the card place shows something else.
   cardPlaceKey: string;
+  // The Log button or the open log form, with its confirmation line.
+  log: ComponentChildren;
   pause: ComponentChildren;
   missed: ComponentChildren;
   announcer: ComponentChildren;
@@ -24,6 +26,7 @@ export function TodayLayout({
   meeting,
   cardPlace,
   cardPlaceKey,
+  log,
   pause,
   missed,
   announcer,
@@ -47,6 +50,7 @@ export function TodayLayout({
       <div ref={cardPlaceRef} class="today-layout__card-place">
         {cardPlace}
       </div>
+      {log}
       <div ref={pauseRef}>{pause}</div>
       {missed}
       {announcer}

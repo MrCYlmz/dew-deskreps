@@ -208,6 +208,8 @@ export function useExercises(api: ApiClient): ExercisesViewModel {
       // `changed` events sent while the stream was down are lost (GH-5 AC 3);
       // the daemon sends a fresh state on connect.
       onReconnected: loadExercises,
+      // The app opens the log form on Today (UI draft GH-23 Q15).
+      onOpenLogForm: () => undefined,
     });
     loadExercises();
     loadState();

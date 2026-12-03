@@ -1,6 +1,11 @@
 import type { Ref } from 'preact';
 import { useId } from 'preact/hooks';
 
+export interface FieldOption {
+  value: string;
+  label: string;
+}
+
 interface FieldProps {
   label: string;
   type: 'text' | 'number' | 'time';
@@ -8,8 +13,8 @@ interface FieldProps {
   error?: string | null | undefined;
   // Without it the input keeps what the user types on its own.
   value?: string;
-  // Renders a select of these values in place of the input.
-  options?: readonly string[] | undefined;
+  // Renders a select of these options in place of the input.
+  options?: readonly FieldOption[] | undefined;
   readOnly?: boolean;
   min?: number;
   max?: number;
@@ -75,8 +80,8 @@ export function Field({
       {options ? (
         <select {...shared}>
           {options.map((option) => (
-            <option key={option} value={option}>
-              {option}
+            <option key={option.value} value={option.value}>
+              {option.label}
             </option>
           ))}
         </select>

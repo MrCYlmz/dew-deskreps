@@ -27,6 +27,7 @@ interface ReminderCardProps {
   onDone: () => void;
   onSnooze: () => void;
   onSkip: (request: SkipRequest) => void;
+  onLogOther: () => void;
 }
 
 const deferredHeadings: Record<DeferredWait, string> = {
@@ -62,6 +63,7 @@ export function ReminderCard({
   onDone,
   onSnooze,
   onSkip,
+  onLogOther,
 }: ReminderCardProps) {
   const headingId = useId();
   const [askingWhy, setAskingWhy] = useState(false);
@@ -151,6 +153,7 @@ export function ReminderCard({
             >
               Skip
             </Button>
+            <Button onClick={onLogOther}>Log other…</Button>
           </div>
         )}
         {error && <Alert>{error}</Alert>}

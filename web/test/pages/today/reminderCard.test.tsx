@@ -90,7 +90,7 @@ afterEach(() => {
 });
 
 describe('Reminder card by status (AC 6)', () => {
-  it('shows a pending reminder with its suggestion and Done, Snooze and Skip, Done first', async () => {
+  it('shows a pending reminder with its suggestion and Done, Snooze, Skip and Log other…, Done first', async () => {
     await renderToday(withOpenReminder({}));
 
     const card = cardRegion('Time to move');
@@ -98,7 +98,12 @@ describe('Reminder card by status (AC 6)', () => {
       within(card).getByRole('heading', { level: 2, name: 'Time to move' }),
     ).toBeInTheDocument();
     expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
-    expect(cardButtonNames(card)).toEqual(['Done', 'Snooze 10 min', 'Skip']);
+    expect(cardButtonNames(card)).toEqual([
+      'Done',
+      'Snooze 10 min',
+      'Skip',
+      'Log other…',
+    ]);
   });
 
   it('shows the suggestion of the open reminder, not the state’s suggestion for a manual log', async () => {
@@ -161,7 +166,7 @@ describe('Reminder card by status (AC 6)', () => {
     },
   );
 
-  it('shows a snoozed reminder with its local snooze end, Done and Skip, and no Snooze', async () => {
+  it('shows a snoozed reminder with its local snooze end, Done, Skip and Log other…, and no Snooze', async () => {
     await renderToday(
       withOpenReminder({
         status: 'snoozed',
@@ -172,7 +177,7 @@ describe('Reminder card by status (AC 6)', () => {
 
     const card = cardRegion('Snoozed until 10:55');
     expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
-    expect(cardButtonNames(card)).toEqual(['Done', 'Skip']);
+    expect(cardButtonNames(card)).toEqual(['Done', 'Skip', 'Log other…']);
     expect(
       screen.queryByRole('button', { name: /^Snooze/ }),
     ).not.toBeInTheDocument();
@@ -196,14 +201,14 @@ describe('Reminder card by status (AC 6)', () => {
     ).toBeInTheDocument();
   });
 
-  it('shows a deferred reminder as waiting for the meeting, with Done and Skip, and no Snooze', async () => {
+  it('shows a deferred reminder as waiting for the meeting, with Done, Skip and Log other…, and no Snooze', async () => {
     await renderToday(
       withOpenReminder({ status: 'deferred', deferredBecause: 'meeting' }),
     );
 
     const card = cardRegion('Waiting for your meeting to end');
     expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
-    expect(cardButtonNames(card)).toEqual(['Done', 'Skip']);
+    expect(cardButtonNames(card)).toEqual(['Done', 'Skip', 'Log other…']);
   });
 
   it('shows the card while paused too', async () => {
@@ -221,6 +226,7 @@ describe('Reminder card by status (AC 6)', () => {
       'Done',
       'Snooze 10 min',
       'Skip',
+      'Log other…',
     ]);
   });
 });
@@ -257,7 +263,11 @@ describe('Reminder card without a usable suggestion (AC 7)', () => {
       expect(
         within(card).getByText('No exercise to suggest.'),
       ).toBeInTheDocument();
-      expect(cardButtonNames(card)).toEqual(['Snooze 10 min', 'Skip']);
+      expect(cardButtonNames(card)).toEqual([
+        'Snooze 10 min',
+        'Skip',
+        'Log other…',
+      ]);
       expect(within(card).queryByText(/Push-ups/)).not.toBeInTheDocument();
     },
   );
@@ -269,7 +279,12 @@ describe('Reminder card without a usable suggestion (AC 7)', () => {
 
     const card = cardRegion('Time to move');
     expect(within(card).getByText('Push-ups: 15 reps')).toBeInTheDocument();
-    expect(cardButtonNames(card)).toEqual(['Done', 'Snooze 10 min', 'Skip']);
+    expect(cardButtonNames(card)).toEqual([
+      'Done',
+      'Snooze 10 min',
+      'Skip',
+      'Log other…',
+    ]);
   });
 
   it.each([
@@ -284,7 +299,7 @@ describe('Reminder card without a usable suggestion (AC 7)', () => {
       heading: 'Waiting for your meeting to end',
     },
   ] as const)(
-    'shows a $status card without a usable suggestion with Skip only',
+    'shows a $status card without a usable suggestion with Skip and Log other… only',
     async ({ status, extra, heading }) => {
       await renderToday(
         withOpenReminder(
@@ -294,7 +309,7 @@ describe('Reminder card without a usable suggestion (AC 7)', () => {
       );
 
       const card = cardRegion(heading);
-      expect(cardButtonNames(card)).toEqual(['Skip']);
+      expect(cardButtonNames(card)).toEqual(['Skip', 'Log other…']);
       expect(within(card).queryByText(/Push-ups/)).not.toBeInTheDocument();
     },
   );
@@ -455,6 +470,7 @@ describe('Reminder card actions (AC 8)', () => {
       'Done',
       'Snooze 10 min',
       'Skip',
+      'Log other…',
     ]);
     expect(daemon.api.skip).not.toHaveBeenCalled();
   });
@@ -974,7 +990,12 @@ describe('Reminder card errors (AC 10)', () => {
     expect(
       screen.queryByRole('group', { name: 'Why skip? (optional)' }),
     ).not.toBeInTheDocument();
-    expect(cardButtonNames(card)).toEqual(['Done', 'Snooze 10 min', 'Skip']);
+    expect(cardButtonNames(card)).toEqual([
+      'Done',
+      'Snooze 10 min',
+      'Skip',
+      'Log other…',
+    ]);
   });
 
   it('keeps a failed skip’s error when the picker opens again, and clears it when the next action starts', async () => {

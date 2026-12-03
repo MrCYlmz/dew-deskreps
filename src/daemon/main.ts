@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 
+import { DEFAULT_CONFIG } from '../config.js';
 import { runProgram } from '../notify/programs.js';
 import { createSystemClock, wallClock } from './clock.js';
 import { createFileLogger } from './logger.js';
@@ -10,18 +11,16 @@ import { runDaemon } from './startup.js';
 // Same depth from src/daemon/ (tsx) and dist/daemon/ (built).
 const WEB_DIST = resolve(import.meta.dirname, '../../web/dist');
 
-const paths = daemonPaths(homedir(), process.env);
+const paths = daemonPaths(homedir());
 const logger = createFileLogger({ file: paths.logFile, clock: wallClock });
 
 const { exited } = runDaemon({
   paths: {
-    configDir: paths.configDir,
     dataDir: paths.dataDir,
     stateDir: paths.stateDir,
-    lockFile: paths.lockFile,
-    procDir: '/proc',
     staticRoot: WEB_DIST,
   },
+  config: DEFAULT_CONFIG,
   clock: createSystemClock(logger),
   logger,
   process,

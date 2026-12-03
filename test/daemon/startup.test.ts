@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { watch, type FSWatcher } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
 import {
@@ -12,7 +12,7 @@ import {
 } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer, type Server } from 'node:net';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
@@ -21,7 +21,11 @@ import {
   StateResponseSchema,
   type StateResponse,
 } from '../../src/api/contract.js';
-import { DEFAULT_CONFIG } from '../../src/config.js';
+import {
+  DEFAULT_CONFIG,
+  STOP_WRITE_WAIT_MS,
+  type Config,
+} from '../../src/config.js';
 import { runDaemon, type DaemonRun } from '../../src/daemon/startup.js';
 import type { ProgramExit } from '../../src/notify/programs.js';
 import { DataFileSchema, type DataFile } from '../../src/domain/types.js';
@@ -30,7 +34,6 @@ import {
   dataFile,
   exercise,
   makeTempDir,
-  modeOf,
   reminder,
   removeTempDir,
   writeDataFile,
@@ -48,7 +51,11 @@ import {
   clearForeignOwners,
   reportForeignOwner,
 } from '../helpers/foreign-owner.js';
-import { holdDataWrites, releaseHeldWrites } from '../helpers/held-writes.js';
+import {
+  holdDataWrites,
+  releaseHeldWrites,
+  type HeldWrite,
+} from '../helpers/held-writes.js';
 import {
   acceptsConnection,
   errorCode,
@@ -65,29 +72,24 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   );
 });
 
-// SPEC §3.5 startup order, one daemon and config file; §2 lock and logs;
-// SR-7, SR-14, SR-19, A30, A40, A47, A57. Every run uses temporary folders, a
-// fake /proc, a fake clock, a fake process handle and port 0.
+// SPEC §3.5 startup order and one daemon; §2 logs; SR-7, SR-14, SR-19, A30,
+// A47, A57; GH-51: no config file and no lock file, the port bind alone stops
+// a second daemon. Every run uses temporary folders, a fake clock, a fake
+// process handle and port 0.
 
 // The pid of the daemon under test, as its process handle reports it.
 const OWN_PID = 424242;
-// A pid the tests name in a lock left by another process.
-const OTHER_PID = 5555;
 // SPEC §4.1 timing: the scheduler ticks every 15 s.
 const SCHEDULER_TICK_MS = 15_000;
 
-const alreadyRuns = (pid: number) =>
-  `DeskReps already runs (pid ${String(pid)}); stop it with systemctl --user stop deskreps`;
+// SPEC §3.5 one daemon (SR-7), GH-51 AC 8.
 const portInUse = (port: number) =>
-  `port ${String(port)} is in use; stop the other program or change port in config.json`;
+  `port ${String(port)} is in use; stop the other program`;
 
 interface Folders {
   root: string;
-  configDir: string;
   dataDir: string;
   stateDir: string;
-  lockFile: string;
-  procDir: string;
   // Holds notify-send, pw-play, paplay and pactl; the default PATH of a run.
   toolsDir: string;
 }
@@ -101,11 +103,11 @@ interface Started {
 }
 
 interface StartOptions {
-  // 'config' binds the port from config.json, as the real daemon does.
+  // 'config' binds the config's port, as the real daemon does.
   port?: number | 'config';
+  // The settings of src/config.ts by default (GH-51 AC 2).
+  config?: Config;
   staticRoot?: string;
-  lockFile?: string;
-  procDir?: string;
   // The PATH the tools are looked up in; the folders' toolsDir by default.
   toolPath?: string;
   programs?: FakePrograms;
@@ -114,7 +116,6 @@ interface StartOptions {
 const roots: string[] = [];
 const running: Started[] = [];
 const blockers: Server[] = [];
-const children: ChildProcess[] = [];
 const watchers: FSWatcher[] = [];
 
 beforeEach(() => {
@@ -134,21 +135,16 @@ afterEach(async () => {
   for (const blocker of blockers.splice(0)) {
     await new Promise((resolve) => blocker.close(resolve));
   }
-  for (const child of children.splice(0)) child.kill('SIGKILL');
   for (const root of roots.splice(0)) await removeTempDir(root);
 });
 
-// The data folder exists and is empty; config and state folders are missing,
-// as on a first start.
+// The data folder exists and is empty; the state folder is missing, as on a
+// first start.
 async function folders(): Promise<Folders> {
   const root = await makeTempDir();
   roots.push(root);
   const dataDir = join(root, 'share', 'deskreps');
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const runtimeDir = join(root, 'run');
-  await mkdir(runtimeDir, { mode: 0o700 });
-  const procDir = join(root, 'proc');
-  await mkdir(procDir, { mode: 0o700 });
   const toolsDir = join(root, 'bin');
   await mkdir(toolsDir, { mode: 0o700 });
   for (const tool of ['notify-send', 'pw-play', 'paplay', 'pactl']) {
@@ -156,11 +152,8 @@ async function folders(): Promise<Folders> {
   }
   return {
     root,
-    configDir: join(root, 'config', 'deskreps'),
     dataDir,
     stateDir: join(root, 'state', 'deskreps'),
-    lockFile: join(runtimeDir, 'deskreps.lock'),
-    procDir,
     toolsDir,
   };
 }
@@ -178,15 +171,13 @@ function start(where: Folders, options: StartOptions = {}): Started {
   const port = options.port ?? 0;
   const run = runDaemon({
     paths: {
-      configDir: where.configDir,
       dataDir: where.dataDir,
       stateDir: where.stateDir,
-      lockFile: options.lockFile ?? where.lockFile,
-      procDir: options.procDir ?? where.procDir,
       ...(options.staticRoot !== undefined && {
         staticRoot: options.staticRoot,
       }),
     },
+    config: options.config ?? DEFAULT_CONFIG,
     clock,
     logger,
     process: daemonProcess,
@@ -220,47 +211,34 @@ async function startLoaded(
   return { ...started, port };
 }
 
-async function exists(path: string): Promise<boolean> {
-  return stat(path).then(
-    () => true,
-    () => false,
+// Every file and folder under `root`, relative to it.
+async function tree(root: string): Promise<string[]> {
+  const entries = await readdir(root, { recursive: true });
+  return entries.map((entry) => relative(root, join(root, entry))).sort();
+}
+
+// Name, contents and modification time of every file in the data folder.
+async function snapshot(dataDir: string): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  for (const name of await readdir(dataDir)) {
+    const path = join(dataDir, name);
+    files[name] =
+      `${String((await stat(path)).mtimeMs)} ${await readFile(path, 'utf8')}`;
+  }
+  return files;
+}
+
+// A data folder a start would write to: an open reminder to mark missed
+// (FR-27) and yesterday's backup to replace.
+async function dataToWrite(where: Folders): Promise<void> {
+  await writeDataFile(
+    where.dataDir,
+    dataFile({ exercises: [exercise()], reminders: [reminder()] }),
   );
-}
-
-// A process the test names in a lock, as /proc shows it: NUL after each
-// argument.
-async function fakeProcEntry(
-  procDir: string,
-  pid: number,
-  cmdline: string[],
-): Promise<void> {
-  await mkdir(join(procDir, String(pid)));
-  await writeFile(
-    join(procDir, String(pid), 'cmdline'),
-    cmdline.map((argument) => `${argument}\0`).join(''),
-  );
-}
-
-async function writeLock(lockFile: string, contents: string): Promise<void> {
-  await writeFile(lockFile, contents, { mode: 0o600 });
-}
-
-// A lock left by a running DeskReps daemon.
-async function liveLock(where: Folders): Promise<void> {
-  await fakeProcEntry(where.procDir, OTHER_PID, [
-    '/usr/local/bin/node',
-    '/opt/deskreps/dist/daemon/main.js',
-  ]);
-  await writeLock(where.lockFile, String(OTHER_PID));
-}
-
-async function writeConfig(where: Folders, config: unknown): Promise<void> {
-  await mkdir(where.configDir, { recursive: true, mode: 0o700 });
-  await writeFile(
-    join(where.configDir, 'config.json'),
-    JSON.stringify(config),
-    { mode: 0o600 },
-  );
+  const backup = join(where.dataDir, 'data.json.bak');
+  await writeFile(backup, 'yesterday', { mode: 0o600 });
+  const yesterday = new Date(sessionStart.getTime() - 24 * 60 * MINUTE);
+  await utimes(backup, yesterday, yesterday);
 }
 
 // A port another program holds on 127.0.0.1.
@@ -295,94 +273,58 @@ function expectOneLineRefusal(started: Started, line: string): void {
   expect(started.logger.messages('error')).toEqual([line]);
 }
 
-describe('startup order (AC 3, A47)', () => {
+describe('startup order (AC 3, A47, GH-51 AC 8)', () => {
   test('startup sets the umask to 0077', async () => {
     const started = await startLoaded(await folders());
 
     expect(started.process.umasks).toContain(0o077);
   });
 
-  test('a missing config.json is written with the defaults, 0600, once the port is bound', async () => {
+  test('a start writes only data.json and creates only the data and state folders: no config file, no lock file', async () => {
     const where = await folders();
-    await startLoaded(where);
+    const before = await tree(where.root);
+    const started = await startLoaded(where);
 
-    const configPath = join(where.configDir, 'config.json');
-    const written: unknown = JSON.parse(await readFile(configPath, 'utf8'));
-    expect(written).toMatchObject({ port: 4777, intervalMinutes: 60 });
-    expect(await modeOf(configPath)).toBe(0o600);
-    expect(await modeOf(where.configDir)).toBe(0o700);
-  });
+    started.process.emit('SIGTERM');
+    expect(await started.run.exited).toBe(0);
 
-  test('a start that fails at step 2 (invalid config) changes nothing in the data folder and takes no lock', async () => {
-    const where = await folders();
-    await writeConfig(where, { intervalMinutes: 99999 });
-    const started = start(where);
-
-    expect(await started.run.exited).not.toBe(0);
-    expect(await started.run.bound).toBeUndefined();
-    expectOneLineRefusal(
-      started,
-      'config.json: intervalMinutes must be between 5 and 480',
+    expect(await tree(where.root)).toEqual(
+      [...before, 'share/deskreps/data.json', 'state', 'state/deskreps'].sort(),
     );
-    expect(await readdir(where.dataDir)).toEqual([]);
-    expect(await exists(where.lockFile)).toBe(false);
   });
 
-  test('a start that fails at step 3 (lock held) changes nothing in the data folder and writes no config', async () => {
+  test('a start that fails at the bind (port in use) changes nothing in the data folder', async () => {
     const where = await folders();
-    await liveLock(where);
-    const started = start(where);
-
-    expect(await started.run.exited).not.toBe(0);
-    expect(await started.run.bound).toBeUndefined();
-    expectOneLineRefusal(started, alreadyRuns(OTHER_PID));
-    expect(await readdir(where.dataDir)).toEqual([]);
-    expect(await exists(join(where.configDir, 'config.json'))).toBe(false);
-  });
-
-  test('a start that fails at step 4 (port in use) changes nothing in the data folder and writes no config', async () => {
-    const where = await folders();
+    await dataToWrite(where);
+    const before = await snapshot(where.dataDir);
     const started = start(where, { port: await occupiedPort() });
 
     expect(await started.run.exited).not.toBe(0);
     expect(await started.run.bound).toBeUndefined();
-    expect(oneLine(started.process.stderrText)).toBe(true);
-    expect(await exists(where.lockFile)).toBe(false);
-    expect(await readdir(where.dataDir)).toEqual([]);
-    expect(await exists(join(where.configDir, 'config.json'))).toBe(false);
+    expect(await snapshot(where.dataDir)).toEqual(before);
   });
 
-  test('the config is read before the lock: an invalid config and a held lock refuse with the config line', async () => {
+  test('the directory checks come first: a data folder owned by another user and a port in use refuse with the folder line', async () => {
     const where = await folders();
-    await writeConfig(where, { intervalMinutes: 99999 });
-    await liveLock(where);
-    const started = start(where);
-
-    await started.run.exited;
-    expectOneLineRefusal(
-      started,
-      'config.json: intervalMinutes must be between 5 and 480',
-    );
-  });
-
-  test('the lock is taken before the bind: a held lock and a port in use refuse with the lock line', async () => {
-    const where = await folders();
-    await liveLock(where);
-    const started = start(where, { port: await occupiedPort() });
-
-    await started.run.exited;
-    expectOneLineRefusal(started, alreadyRuns(OTHER_PID));
-  });
-
-  test('the directory checks come first: a data folder owned by another user and an invalid config refuse with the folder line', async () => {
-    const where = await folders();
-    await writeConfig(where, { intervalMinutes: 99999 });
     reportForeignOwner(where.dataDir);
-    const started = start(where);
+    const started = start(where, { port: await occupiedPort() });
 
     await started.run.exited;
+    expect(oneLine(started.process.stderrText)).toBe(true);
     expect(started.process.stderrText).toContain('owned by another user');
     expect(started.process.stderrText).toContain(where.dataDir);
+  });
+
+  test('the port is bound before loading: a port in use and an invalid data file refuse with the port line', async () => {
+    const where = await folders();
+    await writeFile(join(where.dataDir, 'data.json'), 'not json', {
+      mode: 0o600,
+    });
+    const port = await occupiedPort();
+    const started = start(where, { port });
+
+    await started.run.exited;
+    expectOneLineRefusal(started, portInUse(port));
   });
 });
 
@@ -439,9 +381,9 @@ describe('requests while loading (AC 4)', () => {
     'a POST %s during loading is held and answered once loading is done',
     async (_name, chunked) => {
       const where = await folders();
-      // Today's backup exists, so the write rotates nothing: a rotation would
-      // copy data.json, which is still the pipe.
-      const backup = join(where.dataDir, 'data.json.bak.1');
+      // Today's backup exists, so the write takes none: a backup would copy
+      // data.json, which is still the pipe.
+      const backup = join(where.dataDir, 'data.json.bak');
       await writeDataFile(where.dataDir, dataFile());
       await rename(join(where.dataDir, 'data.json'), backup);
       await utimes(backup, sessionStart, sessionStart);
@@ -503,25 +445,11 @@ describe('requests while loading (AC 4)', () => {
     expect(await started.run.exited).not.toBe(0);
     expect(await settled).toBe('closed');
     expect(oneLine(started.process.stderrText)).toBe(true);
-    expect(await exists(where.lockFile)).toBe(false);
   });
 });
 
 describe('startup failures (AC 5)', () => {
-  test('an invalid config prints one line naming the field, never its value', async () => {
-    const where = await folders();
-    await writeConfig(where, { intervalMinutes: 99999 });
-    const started = start(where);
-
-    expect(await started.run.exited).not.toBe(0);
-    expectOneLineRefusal(
-      started,
-      'config.json: intervalMinutes must be between 5 and 480',
-    );
-    expect(started.process.stderrText).not.toContain('99999');
-  });
-
-  test('a loading refusal from storage prints one line, removes the own lock and exits non-zero', async () => {
+  test('a loading refusal from storage prints one line and exits non-zero', async () => {
     const where = await folders();
     await writeFile(join(where.dataDir, 'data.json'), 'not json', {
       mode: 0o600,
@@ -534,7 +462,6 @@ describe('startup failures (AC 5)', () => {
     expect(started.logger.messages('error')).toEqual([
       started.process.stderrText.trimEnd(),
     ]);
-    expect(await exists(where.lockFile)).toBe(false);
   });
 
   test('a data folder owned by another user prints one line and exits non-zero', async () => {
@@ -548,153 +475,47 @@ describe('startup failures (AC 5)', () => {
     expect(started.logger.messages('error')).toEqual([
       started.process.stderrText.trimEnd(),
     ]);
-    expect(await exists(where.lockFile)).toBe(false);
   });
 });
 
-describe('one daemon (AC 6–9, SR-7, A40)', () => {
-  test('the lock is created 0600 at the lock path and holds the daemon pid', async () => {
+describe('one daemon (SR-7, GH-51 AC 8)', () => {
+  test('a second daemon on the same port is stopped by the bind with the port line, changes nothing in the data folder and leaves the first running', async () => {
     const where = await folders();
-    await startLoaded(where);
+    await dataToWrite(where);
+    const first = await startLoaded(where);
+    const before = await snapshot(where.dataDir);
 
-    expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
-      String(OWN_PID),
-    );
-    expect(await modeOf(where.lockFile)).toBe(0o600);
+    const second = start(where, { port: first.port });
+
+    expect(await second.run.exited).not.toBe(0);
+    expectOneLineRefusal(second, portInUse(first.port));
+    expect(await snapshot(where.dataDir)).toEqual(before);
+    expect((await fetch(url(first.port, '/api/state'))).status).toBe(200);
   });
 
-  test('a lock in the missing state folder is created there, in a 0700 folder', async () => {
+  test('a lock file left by an earlier version is ignored and left as it is', async () => {
     const where = await folders();
-    const lockFile = join(where.stateDir, 'deskreps.lock');
-    await startLoaded(where, { lockFile });
-
-    expect((await readFile(lockFile, 'utf8')).trim()).toBe(String(OWN_PID));
-    expect(await modeOf(where.stateDir)).toBe(0o700);
-  });
-
-  test('a lock naming a running DeskReps daemon refuses the start and is left in place', async () => {
-    const where = await folders();
-    await liveLock(where);
-    const started = start(where);
-
-    expect(await started.run.exited).not.toBe(0);
-    expectOneLineRefusal(started, alreadyRuns(OTHER_PID));
-    expect(await readFile(where.lockFile, 'utf8')).toBe(String(OTHER_PID));
-  });
-
-  test('a lock naming a pid that does not run is stale: the start takes the lock', async () => {
-    const where = await folders();
-    await writeLock(where.lockFile, String(OTHER_PID));
-    await startLoaded(where);
-
-    expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
-      String(OWN_PID),
-    );
-  });
-
-  test('a lock naming a pid that runs another program is stale: the start takes the lock', async () => {
-    const where = await folders();
-    await fakeProcEntry(where.procDir, OTHER_PID, [
-      'bash',
-      '-c',
-      'node /opt/deskreps/dist/daemon/main.js',
-    ]);
-    await writeLock(where.lockFile, String(OTHER_PID));
-    await startLoaded(where);
-
-    expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
-      String(OWN_PID),
-    );
-  });
-
-  test('an empty lock is stale: the start takes the lock', async () => {
-    const where = await folders();
-    await writeLock(where.lockFile, '');
-    await startLoaded(where);
-
-    expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
-      String(OWN_PID),
-    );
-  });
-
-  describe('against the real /proc', () => {
-    async function spawnNode(script: string): Promise<number> {
-      await mkdir(join(script, '..'), { recursive: true });
-      await writeFile(script, 'setInterval(() => {}, 1 << 30);\n');
-      const child = spawn(process.execPath, [script], { stdio: 'ignore' });
-      children.push(child);
-      await new Promise<void>((resolve, reject) => {
-        child.once('spawn', resolve);
-        child.once('error', reject);
-      });
-      if (child.pid === undefined) throw new Error('the child has no pid');
-      return child.pid;
-    }
-
-    test('a lock naming a running node dist/daemon/main.js refuses the start', async () => {
-      const where = await folders();
-      const pid = await spawnNode(
-        join(where.root, 'checkout', 'dist', 'daemon', 'main.js'),
-      );
-      await writeLock(where.lockFile, String(pid));
-      const started = start(where, { procDir: '/proc' });
-
-      expect(await started.run.exited).not.toBe(0);
-      expectOneLineRefusal(started, alreadyRuns(pid));
-    });
-
-    test('a lock naming a running node with another script is stale', async () => {
-      const where = await folders();
-      const pid = await spawnNode(join(where.root, 'other', 'main.js'));
-      await writeLock(where.lockFile, String(pid));
-      await startLoaded(where, { procDir: '/proc' });
-
-      expect((await readFile(where.lockFile, 'utf8')).trim()).toBe(
-        String(OWN_PID),
-      );
-    });
-  });
-
-  test('a start that fails after taking the lock removes it', async () => {
-    const where = await folders();
-    await writeFile(join(where.dataDir, 'data.json'), 'not json', {
-      mode: 0o600,
-    });
-    const started = start(where);
-
-    await started.run.exited;
-    expect(await exists(where.lockFile)).toBe(false);
-  });
-
-  test('on stop the daemon removes its own lock', async () => {
-    const where = await folders();
+    await mkdir(where.stateDir, { recursive: true, mode: 0o700 });
+    const oldLock = join(where.stateDir, 'deskreps.lock');
+    await writeFile(oldLock, '5555\n', { mode: 0o600 });
     const started = await startLoaded(where);
 
     started.process.emit('SIGTERM');
 
     expect(await started.run.exited).toBe(0);
-    expect(await exists(where.lockFile)).toBe(false);
-  });
-
-  test('on stop a lock rewritten by another daemon is left in place', async () => {
-    const where = await folders();
-    const started = await startLoaded(where);
-    await writeLock(where.lockFile, '7777');
-
-    started.process.emit('SIGTERM');
-
-    expect(await started.run.exited).toBe(0);
-    expect(await readFile(where.lockFile, 'utf8')).toBe('7777');
+    expect(await readFile(oldLock, 'utf8')).toBe('5555\n');
   });
 });
 
 describe('port (AC 10)', () => {
-  test('the daemon binds the port from config.json', async () => {
+  test('the daemon binds the port of its config', async () => {
     const where = await folders();
     const free = await occupiedPort();
     await new Promise((resolve) => blockers.pop()?.close(resolve));
-    await writeConfig(where, { port: free });
-    const started = start(where, { port: 'config' });
+    const started = start(where, {
+      port: 'config',
+      config: { ...DEFAULT_CONFIG, port: free },
+    });
 
     expect(await listening(started.run)).toBe(free);
     expect((await fetch(url(free, '/api/state'))).status).toBe(200);
@@ -703,12 +524,13 @@ describe('port (AC 10)', () => {
   test('a port in use refuses the start with the line naming the configured port', async () => {
     const where = await folders();
     const port = await occupiedPort();
-    await writeConfig(where, { port });
-    const started = start(where, { port: 'config' });
+    const started = start(where, {
+      port: 'config',
+      config: { ...DEFAULT_CONFIG, port },
+    });
 
     expect(await started.run.exited).not.toBe(0);
     expectOneLineRefusal(started, portInUse(port));
-    expect(await exists(where.lockFile)).toBe(false);
   });
 });
 
@@ -902,7 +724,6 @@ describe('stop (AC 16)', () => {
       expect(await acceptsConnection('127.0.0.1', started.port)).toBe(false);
       expect(started.clock.intervals()).not.toContain(SCHEDULER_TICK_MS);
       expect(started.logger.messages('info')).toContain('stopping');
-      expect(await exists(where.lockFile)).toBe(false);
     },
   );
 
@@ -938,12 +759,96 @@ describe('stop (AC 16)', () => {
   });
 });
 
+// Security review F1 (SR-7): the port bind alone keeps a second daemon away,
+// so the port stays bound while a write queued before the signal is pending
+// and is freed only once it settles or STOP_WRITE_WAIT_MS has passed.
+describe('the port during the stop (SR-7, GH-51 security F1)', () => {
+  // The error code of a bind on 127.0.0.1:`port`, as a second daemon would
+  // try it; undefined when the bind succeeds.
+  async function bindError(port: number): Promise<string | undefined> {
+    const second = createServer();
+    return new Promise((resolve) => {
+      second.once('error', (error: NodeJS.ErrnoException) => {
+        resolve(error.code);
+      });
+      second.listen(port, '127.0.0.1', () => {
+        second.close(() => {
+          resolve(undefined);
+        });
+      });
+    });
+  }
+
+  // A daemon with a POST /api/entries whose write waits at its final rename.
+  async function startWithPendingWrite(where: Folders): Promise<{
+    started: Started & { port: number };
+    held: HeldWrite;
+    posted: Promise<unknown>;
+  }> {
+    const pushUps = exercise();
+    await writeDataFile(where.dataDir, dataFile({ exercises: [pushUps] }));
+    const started = await startLoaded(where);
+    const held = holdDataWrites();
+    const posted = fetch(url(started.port, '/api/entries'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        entries: [{ exerciseId: pushUps.id, amount: 17 }],
+      }),
+    }).catch(() => undefined);
+    await held.reached;
+    return { started, held, posted };
+  }
+
+  test.each(['SIGTERM', 'SIGINT'])(
+    'after %s the port stays bound while a write queued before the signal is pending, and is free once it settles',
+    async (signal) => {
+      const where = await folders();
+      const { started, held, posted } = await startWithPendingWrite(where);
+
+      started.process.emit(signal);
+      await vi.waitFor(() => {
+        expect(started.logger.messages('info')).toContain('stopping');
+      });
+      await settle();
+
+      expect(await bindError(started.port)).toBe('EADDRINUSE');
+
+      held.release();
+      expect(await started.run.exited).toBe(0);
+      await posted;
+      expect(await bindError(started.port)).toBeUndefined();
+    },
+  );
+
+  test('a write still pending after STOP_WRITE_WAIT_MS keeps the port bound until the wait ends, then the port is free', async () => {
+    const where = await folders();
+    const { started, held, posted } = await startWithPendingWrite(where);
+
+    started.process.emit('SIGTERM');
+    await vi.waitFor(() => {
+      expect(started.logger.messages('info')).toContain('stopping');
+    });
+    await settle();
+    await started.clock.runFor(STOP_WRITE_WAIT_MS - 1);
+    await settle();
+
+    expect(await bindError(started.port)).toBe('EADDRINUSE');
+
+    await started.clock.runFor(1);
+    expect(await started.run.exited).toBe(0);
+    expect(await bindError(started.port)).toBeUndefined();
+    held.release();
+    await posted;
+  });
+});
+
 describe('crash (AC 17)', () => {
   test.each([
     ['an uncaught exception', 'uncaughtException'],
     ['an unhandled rejection', 'unhandledRejection'],
   ])(
-    'on %s the daemon logs one error line without values, removes its lock and exits 1',
+    'on %s the daemon logs one error line without values and exits 1',
     async (_name, event) => {
       const where = await folders();
       const started = await startLoaded(where);
@@ -958,7 +863,6 @@ describe('crash (AC 17)', () => {
       const errors = started.logger.messages('error').slice(errorsBefore);
       expect(errors).toHaveLength(1);
       expect(errors.join('')).not.toContain(secret);
-      expect(await exists(where.lockFile)).toBe(false);
     },
   );
 });
@@ -1155,9 +1059,9 @@ describe('restart (GH-21 AC 15, FR-27)', () => {
 
   test('a request held during loading sees no open reminder and the first reminder due per FR-1', async () => {
     const where = await folders();
-    // Today's backup exists, so the startup write rotates nothing: a rotation
-    // would copy data.json, which is still the pipe.
-    const backup = join(where.dataDir, 'data.json.bak.1');
+    // Today's backup exists, so the startup write takes none: a backup would
+    // copy data.json, which is still the pipe.
+    const backup = join(where.dataDir, 'data.json.bak');
     await writeDataFile(where.dataDir, dataFile());
     await rename(join(where.dataDir, 'data.json'), backup);
     await utimes(backup, sessionStart, sessionStart);
@@ -1329,11 +1233,9 @@ describe('desktop notifications and sound (GH-4)', () => {
     const where = await folders();
     await withExercise(where);
     const file = join(where.root, 'mine.oga');
-    await writeConfig(where, {
-      ...DEFAULT_CONFIG,
-      sound: { ...DEFAULT_CONFIG.sound, file },
+    const started = await startLoaded(where, {
+      config: { ...DEFAULT_CONFIG, sound: { ...DEFAULT_CONFIG.sound, file } },
     });
-    const started = await startLoaded(where);
 
     await untilFirstFire(started);
     await untilSounds(started, 1);
@@ -1431,14 +1333,18 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
   ): Promise<Started & { port: number; where: Folders; reminderId: string }> {
     const where = await folders();
     await writeDataFile(where.dataDir, dataFile({ exercises: [exercise()] }));
+    let config = options.config;
     if (options.soundFile !== undefined) {
       await writeFile(options.soundFile, 'OggS', { mode: 0o600 });
-      await writeConfig(where, {
+      config = {
         ...DEFAULT_CONFIG,
         sound: { ...DEFAULT_CONFIG.sound, file: options.soundFile },
-      });
+      };
     }
-    const started = await startLoaded(where, options);
+    const started = await startLoaded(where, {
+      ...options,
+      ...(config !== undefined && { config }),
+    });
     await started.clock.runFor(60 * MINUTE);
     await settle();
     const { openReminder } = await stateOf(started.port);
@@ -1699,15 +1605,13 @@ describe('meeting detection (GH-12)', () => {
     return dir;
   }
 
-  async function withMic(where: Folders, enabled: boolean): Promise<void> {
-    await writeConfig(where, {
-      ...DEFAULT_CONFIG,
-      meetings: {
-        ...DEFAULT_CONFIG.meetings,
-        mic: { ...DEFAULT_CONFIG.meetings.mic, enabled },
-      },
-    });
-  }
+  const MIC_DISABLED: Config = {
+    ...DEFAULT_CONFIG,
+    meetings: {
+      ...DEFAULT_CONFIG.meetings,
+      mic: { ...DEFAULT_CONFIG.meetings.mic, enabled: false },
+    },
+  };
 
   test('polls pactl by the absolute path found in PATH, every 30 s, with -f json list source-outputs and the 5 s timeout (AC 3, SR-10)', async () => {
     const where = await folders();
@@ -1742,17 +1646,18 @@ describe('meeting detection (GH-12)', () => {
 
   test('a missing pactl adds no warning while mic.enabled is false (amended AC 4)', async () => {
     const where = await folders();
-    await withMic(where, false);
     const toolPath = await withoutPactl(where);
-    const started = await startLoaded(where, { toolPath });
+    const started = await startLoaded(where, {
+      toolPath,
+      config: MIC_DISABLED,
+    });
 
     expect(await warningsOf(started.port)).toEqual([]);
   });
 
   test('with mic.enabled false pactl is never run (AC 3)', async () => {
     const where = await folders();
-    await withMic(where, false);
-    const started = await startLoaded(where);
+    const started = await startLoaded(where, { config: MIC_DISABLED });
 
     await started.clock.runFor(5 * POLL_MS);
     await settle();
