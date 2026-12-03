@@ -113,14 +113,16 @@ describe('runProgram (AC 4)', () => {
 
   // GH-12 security L1: a program that ignores the timeout's SIGTERM would
   // never settle, so after a short grace it gets SIGKILL. The timeout leaves
-  // Node time to install its SIGTERM handler first.
+  // Node time to install its SIGTERM handler first, even on a slow CI runner:
+  // a SIGTERM that comes earlier ends the program before the grace starts.
+  const HANDLER_STARTUP_MS = 5_000;
   test(
     'a program that ignores SIGTERM at its timeout is killed with SIGKILL after the grace',
     async () => {
       const run = runProgram(
         node,
         script("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"),
-        { timeoutMs: 1_000 },
+        { timeoutMs: HANDLER_STARTUP_MS },
       );
       // A run that fails here must not leave the program behind.
       onTestFinished(() => {
@@ -132,6 +134,6 @@ describe('runProgram (AC 4)', () => {
         signal: 'SIGKILL',
       });
     },
-    1_000 + CHILD_KILL_GRACE_MS + 5_000,
+    HANDLER_STARTUP_MS + CHILD_KILL_GRACE_MS + 5_000,
   );
 });
