@@ -13,8 +13,8 @@ import {
 } from '../helpers/fake-programs.js';
 import { RecordingLogger } from '../helpers/recording-logger.js';
 
-// GH-4 AC 3 and AC 5 (SPEC §5, SR-10): the tools are looked up once, in the
-// absolute entries of PATH only. The files are never run: the version check
+// GH-4 AC 3 and AC 5, GH-49 AC 2 (SPEC §5, SR-10): the tools are looked up
+// once, in the absolute entries of PATH only. The files are never run: the version check
 // goes to fake programs.
 
 const CHILD_TIMEOUT_MS = 5_000;
@@ -52,13 +52,14 @@ function lookUp(path: string | undefined, programs = new FakePrograms()) {
 describe('finding the tools in PATH (AC 3)', () => {
   test('finds each tool in the absolute entries of PATH, by its absolute path', async () => {
     const first = await binDir('notify-send');
-    const second = await binDir('pw-play', 'paplay');
+    const second = await binDir('pw-play', 'paplay', 'xdg-open');
 
     const tools = await lookUp(`${first}:${second}`).tools;
 
     expect(tools).toEqual({
       notifySend: join(first, 'notify-send'),
       soundPlayer: { name: 'pw-play', path: join(second, 'pw-play') },
+      xdgOpen: join(second, 'xdg-open'),
       warnings: [],
     });
   });
@@ -127,6 +128,7 @@ describe('finding the tools in PATH (AC 3)', () => {
 
     expect(tools.notifySend).toBeUndefined();
     expect(tools.soundPlayer).toBeUndefined();
+    expect(tools.xdgOpen).toBeUndefined();
     expect([...tools.warnings].sort()).toEqual([
       'notify_send_missing',
       'sound_player_missing',
@@ -314,5 +316,52 @@ describe('notify-send (AC 5)', () => {
       logger.messages('warn').some((line) => line.includes('notify-send')),
     ).toBe(true);
     expect(programs.started).toEqual([]);
+  });
+});
+
+describe('xdg-open (GH-49 AC 2, SPEC §5, A59)', () => {
+  test('is found by its absolute path and never run at lookup', async () => {
+    const dir = await binDir('notify-send', 'pw-play', 'xdg-open');
+
+    const { tools, programs } = lookUp(dir);
+
+    expect((await tools).xdgOpen).toBe(join(dir, 'xdg-open'));
+    expect(programs.named('xdg-open')).toEqual([]);
+  });
+
+  test('the first entry that holds it wins, and a relative entry is never searched', async () => {
+    const shadow = await binDir('xdg-open');
+    const first = await binDir('xdg-open');
+    const second = await binDir('xdg-open');
+
+    const tools = await lookUp(
+      `${relative(process.cwd(), shadow)}:${first}:${second}`,
+    ).tools;
+
+    expect(tools.xdgOpen).toBe(join(first, 'xdg-open'));
+  });
+
+  test('a missing xdg-open is logged as one warning and adds no state warning', async () => {
+    const dir = await binDir('notify-send', 'pw-play');
+
+    const { tools, logger } = lookUp(dir);
+
+    const found = await tools;
+    expect(found.xdgOpen).toBeUndefined();
+    expect(found.warnings).toEqual([]);
+    expect(
+      logger.messages('warn').filter((line) => line.includes('xdg-open')),
+    ).toHaveLength(1);
+  });
+
+  test('with xdg-open present nothing is logged about it', async () => {
+    const dir = await binDir('notify-send', 'pw-play', 'xdg-open');
+
+    const { tools, logger } = lookUp(dir);
+    await tools;
+
+    expect(
+      logger.lines.filter(({ message }) => message.includes('xdg-open')),
+    ).toEqual([]);
   });
 });

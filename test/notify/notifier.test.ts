@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 
 import type { ReminderNotice } from '../../src/domain/ports.js';
 import { createNotifier } from '../../src/notify/notifier.js';
+import type { ProgramExit } from '../../src/notify/programs.js';
 import {
   FakePrograms,
   onlyOne,
@@ -11,22 +12,29 @@ import {
 import { settle } from '../helpers/sse.js';
 import { RecordingLogger } from '../helpers/recording-logger.js';
 
-// GH-4 ACs 2, 4, 6, 9, 13 and 17: the notify-send adapter. The texts are the
+// GH-4 ACs 2, 4, 6, 9 and 13: the notify-send adapter. The texts are the
 // approved UI draft's (tasks/GH-4/ui-draft.md §1, §2); SPEC §5, SR-8, SR-9.
+// GH-49 ACs 2 and 4: opening the browser with xdg-open (FR-9, A59).
 
 const NOTIFY_SEND = '/opt/test-bin/notify-send';
+const XDG_OPEN = '/opt/test-bin/xdg-open';
 const CHILD_TIMEOUT_MS = 5_000;
 
 const SUMMARY = 'Time to move';
 const LINE_2 = 'Click to log something else.';
 
 function setUp(
-  options: { notifySend?: string | undefined; port?: number } = {},
+  options: {
+    notifySend?: string | undefined;
+    xdgOpen?: string | undefined;
+    port?: number;
+  } = {},
 ) {
   const programs = new FakePrograms(() => undefined);
   const logger = new RecordingLogger();
   const notifier = createNotifier({
     notifySend: 'notifySend' in options ? options.notifySend : NOTIFY_SEND,
+    xdgOpen: 'xdgOpen' in options ? options.xdgOpen : XDG_OPEN,
     run: programs.run,
     logger,
     port: options.port ?? 4777,
@@ -286,33 +294,103 @@ describe('notify-send failing at fire time (AC 9)', () => {
   });
 });
 
-describe('the no-tab hint (AC 12, AC 17, UI draft §1.2)', () => {
-  test('is a plain notification at normal urgency with the hint texts and the bound port', () => {
+describe('opening the browser (GH-49 AC 2, SPEC §5, SR-8, SR-10, SR-11)', () => {
+  test('runs xdg-open by its path with the one argument http://127.0.0.1:<port>, no --', () => {
     const { programs, notifier } = setUp({ port: 5123 });
 
-    notifier.showNoTabHint();
+    void notifier.openBrowser();
 
     const program = onlyOne(programs.started);
-    expect(program.file).toBe(NOTIFY_SEND);
-    const { options, positional } = splitAtDashes(program.args);
-    expect(options.sort()).toEqual(
-      ['--app-name=DeskReps', '--urgency=normal'].sort(),
-    );
-    expect(positional).toEqual([
-      'No DeskReps tab open',
-      'Open http://127.0.0.1:5123 in a pinned tab to log from notifications.',
+    expect(program.file).toBe(XDG_OPEN);
+    expect(program.args).toEqual(['http://127.0.0.1:5123']);
+  });
+
+  test('xdg-open is killed after the 5 s timeout of a short-lived call (A18)', () => {
+    const { programs, notifier } = setUp();
+
+    void notifier.openBrowser();
+
+    expect(onlyOne(programs.started).options.timeoutMs).toBe(CHILD_TIMEOUT_MS);
+  });
+
+  test('the URL is the same for every open: nothing but the port goes into it', () => {
+    const { programs, notifier } = setUp({ port: 4777 });
+
+    void notifier.openBrowser();
+    void notifier.openBrowser();
+
+    expect(programs.started.map(({ args }) => args)).toEqual([
+      ['http://127.0.0.1:4777'],
+      ['http://127.0.0.1:4777'],
     ]);
   });
 
-  test('is killed after the short-lived timeout and runs with NOTIFY_IGNORE_PORTAL=1', () => {
+  test('resolves true when xdg-open exits with 0, and logs no failure', async () => {
+    const { programs, logger, notifier } = setUp();
+
+    const opened = notifier.openBrowser();
+    onlyOne(programs.started).end({ kind: 'exited', code: 0, stdout: '' });
+
+    expect(await opened).toBe(true);
+    expect(errorLines(logger)).toEqual([]);
+  });
+
+  test('does not resolve while xdg-open still runs', async () => {
+    const { notifier } = setUp();
+    let settled = false;
+
+    void notifier.openBrowser().then(() => {
+      settled = true;
+    });
+    await settle();
+
+    expect(settled).toBe(false);
+  });
+});
+
+describe('xdg-open failing (GH-49 AC 4, A59)', () => {
+  test.each<[string, ProgramExit]>([
+    ['a spawn error', { kind: 'failed', message: 'spawn EACCES' }],
+    ['a non-zero exit', { kind: 'exited', code: 4, stdout: '' }],
+    [
+      'the timeout, which kills it',
+      { kind: 'signalled', signal: 'SIGTERM', stdout: '' },
+    ],
+  ])('%s resolves false and is logged as one warning', async (_, exit) => {
+    const { programs, logger, notifier } = setUp();
+
+    const opened = notifier.openBrowser();
+    onlyOne(programs.started).end(exit);
+
+    expect(await opened).toBe(false);
+    expect(logger.messages('warn')).toHaveLength(1);
+    expect(logger.messages('error')).toEqual([]);
+  });
+
+  test('a failure shows no notification', async () => {
     const { programs, notifier } = setUp();
 
-    notifier.showNoTabHint();
+    const opened = notifier.openBrowser();
+    onlyOne(programs.started).end({ kind: 'exited', code: 1, stdout: '' });
+    await opened;
+    await settle();
 
-    expect(onlyOne(programs.started).options).toEqual({
-      timeoutMs: CHILD_TIMEOUT_MS,
-      env: { NOTIFY_IGNORE_PORTAL: '1' },
-    });
+    expect(programs.named('notify-send')).toEqual([]);
+  });
+
+  test('with xdg-open missing nothing is started and it resolves false', async () => {
+    const { programs, notifier } = setUp({ xdgOpen: undefined });
+
+    expect(await notifier.openBrowser()).toBe(false);
+    expect(programs.started).toEqual([]);
+  });
+
+  test('without a usable notify-send xdg-open still runs', () => {
+    const { programs, notifier } = setUp({ notifySend: undefined });
+
+    void notifier.openBrowser();
+
+    expect(onlyOne(programs.started).file).toBe(XDG_OPEN);
   });
 });
 
@@ -321,7 +399,6 @@ describe('without a usable notify-send (AC 5)', () => {
     const { programs, notifier } = setUp({ notifySend: undefined });
 
     const notification = notifier.showReminder(pushUps);
-    notifier.showNoTabHint();
 
     expect(programs.started).toEqual([]);
     expect(await notification.outcome).toBeUndefined();

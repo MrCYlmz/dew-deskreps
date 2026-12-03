@@ -85,8 +85,6 @@ const WARNING_MESSAGES = {
   data_limit_reached:
     'The data file holds the most reminders it can; no new reminder is created',
   storage_write_failed: 'The data file could not be written',
-  no_tab_connected:
-    'No DeskReps tab is open; keep one open in a pinned tab to log from notifications',
   notify_send_missing:
     'notify-send was not found; reminders show in the web UI only. Install libnotify for desktop notifications',
   notify_send_too_old:

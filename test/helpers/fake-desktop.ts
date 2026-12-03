@@ -60,11 +60,33 @@ export class FakeNotification implements OpenNotification {
   }
 }
 
+// One start of xdg-open (SPEC §5, FR-9): it runs until the test ends it.
+export class FakeBrowserOpen {
+  readonly result: Promise<boolean>;
+  #resolve: (opened: boolean) => void;
+
+  constructor() {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    this.result = promise;
+    this.#resolve = resolve;
+  }
+
+  // xdg-open exited with 0.
+  succeed(): void {
+    this.#resolve(true);
+  }
+
+  // A spawn error, a non-zero exit or the timeout (A59).
+  fail(): void {
+    this.#resolve(false);
+  }
+}
+
 export class FakeNotifier implements Notifier {
   readonly shown: FakeNotification[] = [];
   // How many were open as each one was shown (SR-13).
   readonly openAtShow: number[] = [];
-  noTabHints = 0;
+  readonly browserOpens: FakeBrowserOpen[] = [];
 
   showReminder(notice: ReminderNotice): FakeNotification {
     this.openAtShow.push(this.open().length);
@@ -73,8 +95,16 @@ export class FakeNotifier implements Notifier {
     return notification;
   }
 
-  showNoTabHint(): void {
-    this.noTabHints++;
+  openBrowser(): Promise<boolean> {
+    const browserOpen = new FakeBrowserOpen();
+    this.browserOpens.push(browserOpen);
+    return browserOpen.result;
+  }
+
+  lastBrowserOpen(): FakeBrowserOpen {
+    const browserOpen = this.browserOpens.at(-1);
+    if (browserOpen === undefined) throw new Error('no browser was opened');
+    return browserOpen;
   }
 
   open(): FakeNotification[] {

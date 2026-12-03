@@ -64,10 +64,7 @@ async function wire(data: DataFile = dataFile()): Promise<Wiring> {
   await writeDataFile(dataDir, data);
   const clock = new FakeClock(sessionStart);
   const repository = await openJsonStore({ dataDir, clock });
-  const events = createEventHub({
-    clock,
-    onNoTabAfterGrace: () => undefined,
-  });
+  const events = createEventHub({ clock });
   const reminders = createReminderService({
     repository,
     clock,

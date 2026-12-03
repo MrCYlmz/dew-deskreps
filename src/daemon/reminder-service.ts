@@ -419,10 +419,20 @@ export function createReminderService({
     if (action === 'default') {
       if (events.hasClients()) {
         events.openLogForm(reminderId);
-      } else {
-        notifier.showNoTabHint();
-        events.warnNoTab();
+        return;
       }
+      // FR-9, A58: handed to the tab the browser opens, while the reminder is
+      // not done or skipped. Not awaited: xdg-open may take up to its timeout,
+      // and other actions wait behind this one.
+      const dropHandoff = events.handOffLogForm(reminderId, () =>
+        current().reminders.some(
+          (reminder) => reminder.id === reminderId && canResolve(reminder),
+        ),
+      );
+      void notifier.openBrowser().then((opened) => {
+        // A59: a failure is logged by the notifier, nothing else.
+        if (!opened) dropHandoff();
+      });
       return;
     }
     const resolve = {

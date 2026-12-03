@@ -18,6 +18,8 @@ export interface Tools {
   // Undefined when missing or older than 0.8.
   notifySend: string | undefined;
   soundPlayer: SoundTool | undefined;
+  // Undefined when missing; that is logged only, never a state warning (A59).
+  xdgOpen: string | undefined;
   warnings: ToolWarning[];
 }
 
@@ -58,7 +60,14 @@ export async function lookUpTools({
     );
   }
 
-  return { notifySend, soundPlayer, warnings };
+  const xdgOpen = await find(dirs, 'xdg-open');
+  if (xdgOpen === undefined) {
+    logger.warn(
+      'xdg-open was not found in PATH; install xdg-utils so a notification click with no DeskReps tab open opens the browser',
+    );
+  }
+
+  return { notifySend, soundPlayer, xdgOpen, warnings };
 }
 
 // SPEC §5: pw-play when present, else paplay.

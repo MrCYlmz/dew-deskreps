@@ -40,11 +40,7 @@ export function createApp(deps: AppDeps): Hono {
   app.use('*', ...securityBaseline(deps.port));
 
   const { reminders, events } = deps;
-  const state = () =>
-    stateResponse(reminders.state(), [
-      ...deps.desktopWarnings(),
-      ...events.warnings(),
-    ]);
+  const state = () => stateResponse(reminders.state(), deps.desktopWarnings());
   events.readStateFrom(state);
   registerRoutes(app, {
     ...deps,

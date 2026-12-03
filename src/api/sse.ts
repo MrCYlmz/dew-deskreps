@@ -2,24 +2,20 @@ import type { Context } from 'hono';
 import { streamSSE, type SSEStreamingApi } from 'hono/streaming';
 
 import {
+  BROWSER_HANDOFF_MS,
   MAX_SSE_STREAMS,
-  NO_TAB_GRACE_MS,
   SSE_HEARTBEAT_MS,
 } from '../config.js';
 import type { ChangeKind, Clock, LiveUpdates } from '../domain/ports.js';
 import type { EventData, EventName, StateResponse } from './contract.js';
 import { errorResponse } from './errors.js';
 
-// GET /api/events (SPEC §7 Events) and the no-tab warning (FR-9, A31).
-
-export type NoTabWarning = 'no_tab_connected';
+// GET /api/events (SPEC §7 Events) and the browser handoff (FR-9, A58).
 
 export interface EventHub extends LiveUpdates {
   // The GET /api/state body, sent on connect and after each change. Set by
   // createApp, which holds what the body is built from.
   readStateFrom(state: () => StateResponse): void;
-  // The warnings the hub raises, for the state body.
-  warnings(): NoTabWarning[];
   // Answers GET /api/events once the security baseline has passed it.
   connect(c: Context): Response;
   // For the clean stop: ends every open stream and stops the hub's timers,
@@ -29,32 +25,20 @@ export interface EventHub extends LiveUpdates {
 
 export interface EventHubOptions {
   clock: Clock;
-  // Runs once, when no tab has connected by the end of the grace period
-  // (FR-9).
-  onNoTabAfterGrace: () => void;
 }
 
-// Created when the daemon starts: the no-tab grace period counts from then.
-export function createEventHub({
-  clock,
-  onNoTabAfterGrace,
-}: EventHubOptions): EventHub {
+interface Handoff {
+  reminderId: string;
+  clickedAt: Date;
+  stillWanted: () => boolean;
+}
+
+export function createEventHub({ clock }: EventHubOptions): EventHub {
   // Each client with the function that ends its stream.
   const clients = new Map<SSEStreamingApi, () => void>();
   let readState: (() => StateResponse) | undefined;
-  let tabConnected = false;
-  let warnedNoTab = false;
+  let handoff: Handoff | undefined;
   let closed = false;
-
-  // Runs once, so a tab closing later never brings the warning back (A31).
-  const stopGracePeriod = clock.every(NO_TAB_GRACE_MS, () => {
-    stopGracePeriod();
-    if (!tabConnected) {
-      warnedNoTab = true;
-      onNoTabAfterGrace();
-    }
-    return Promise.resolve();
-  });
 
   // Each event is its name and its data as one line of JSON (§7).
   function send<Name extends EventName>(
@@ -79,12 +63,22 @@ export function createEventHub({
     broadcast('state', readState());
   }
 
+  // A58: the first client to connect takes the handoff, whether or not it is
+  // still due. Compared with the clock instead of a timer, so nothing is left
+  // to stop.
+  function takeHandoff(): string | undefined {
+    const taken = handoff;
+    handoff = undefined;
+    if (taken === undefined) return undefined;
+    const age = clock.now().getTime() - taken.clickedAt.getTime();
+    if (age > BROWSER_HANDOFF_MS || !taken.stillWanted()) return undefined;
+    return taken.reminderId;
+  }
+
   return {
     readStateFrom(state) {
       readState = state;
     },
-
-    warnings: () => (warnedNoTab ? ['no_tab_connected'] : []),
 
     hasClients: () => clients.size > 0,
 
@@ -92,10 +86,12 @@ export function createEventHub({
       broadcast('openLogForm', { reminderId });
     },
 
-    warnNoTab() {
-      if (warnedNoTab) return;
-      warnedNoTab = true;
-      broadcastState();
+    handOffLogForm(reminderId, stillWanted) {
+      const current = { reminderId, clickedAt: clock.now(), stillWanted };
+      handoff = current;
+      return () => {
+        if (handoff === current) handoff = undefined;
+      };
     },
 
     stateChanged: broadcastState,
@@ -123,7 +119,6 @@ export function createEventHub({
       // The callback runs up to its first await before the response is
       // returned, so the slot is taken at once.
       return streamSSE(c, async (client) => {
-        tabConnected = true;
         const stopPing = clock.every(SSE_HEARTBEAT_MS, async () => {
           // A comment line, which EventSource ignores (§3.3).
           await client.write(': ping\n\n');
@@ -139,11 +134,11 @@ export function createEventHub({
           client.onAbort(end);
         });
 
-        if (warnedNoTab) {
-          warnedNoTab = false;
-          broadcastState();
-        } else if (readState !== undefined) {
-          send(client, 'state', readState());
+        if (readState !== undefined) send(client, 'state', readState());
+        // A58: after the client's first state event.
+        const handedOff = takeHandoff();
+        if (handedOff !== undefined) {
+          send(client, 'openLogForm', { reminderId: handedOff });
         }
         await ended;
       });
@@ -151,7 +146,6 @@ export function createEventHub({
 
     close() {
       closed = true;
-      stopGracePeriod();
       for (const end of [...clients.values()]) end();
     },
   };

@@ -11,9 +11,11 @@ import { describeExit, type ProgramExit, type RunProgram } from './programs.js';
 export interface NotifierOptions {
   // Undefined when missing or too old (SPEC §5): nothing is shown then.
   notifySend: string | undefined;
+  // Undefined when missing (SPEC §5): no browser is opened then.
+  xdgOpen: string | undefined;
   run: RunProgram;
   logger: Logger;
-  // The bound port, for the no-tab hint.
+  // The bound port, for the browser URL.
   port: number;
 }
 
@@ -25,7 +27,6 @@ const WITHOUT_SUGGESTION = 'No exercise to suggest.\nClick to log one.';
 const DEFAULT_LABEL = 'Log other…';
 const DONE_LABEL = 'Done';
 const SKIP_LABEL = 'Skip';
-const HINT_SUMMARY = 'No DeskReps tab open';
 
 // SPEC §5: libnotify otherwise sends through the desktop portal when the
 // daemon was started from a snap-confined process.
@@ -48,6 +49,7 @@ const NOT_SHOWN: OpenNotification = {
 
 export function createNotifier({
   notifySend,
+  xdgOpen,
   run,
   logger,
   port,
@@ -94,30 +96,32 @@ export function createNotifier({
       };
     },
 
-    showNoTabHint() {
-      if (notifySend === undefined) return;
-      const program = run(
-        notifySend,
-        [
-          `--app-name=${APP_NAME}`,
-          '--urgency=normal',
-          '--',
-          HINT_SUMMARY,
-          escapeMarkup(
-            `Open http://127.0.0.1:${String(port)} in a pinned tab to log from notifications.`,
-          ),
-        ],
-        { timeoutMs: CHILD_TIMEOUT_MS, env: NOTIFY_ENV },
-      );
-      void program.exit.then((exit) => {
-        if (failed(exit)) {
-          logger.warn(
-            `notify-send failed on the no-tab hint: ${describeExit(exit)}`,
-          );
-        }
-      });
+    async openBrowser() {
+      if (xdgOpen === undefined) {
+        logger.warn('xdg-open was not found at startup; no browser is opened');
+        return false;
+      }
+      // SR-11: the fixed origin and the bound port, nothing else. No `--`:
+      // xdg-open rejects it, and the URL never starts with `-` (SR-8).
+      const exit = await run(xdgOpen, [`http://127.0.0.1:${String(port)}`], {
+        timeoutMs: CHILD_TIMEOUT_MS,
+      }).exit;
+      if (exit.kind === 'exited' && exit.code === 0) return true;
+      if (!endedByStop(exit)) {
+        logger.warn(`xdg-open failed: ${describeExit(exit)}`);
+      }
+      return false;
     },
   };
+}
+
+// The daemon's stop sends SIGINT, then SIGKILL to a program that ignored it
+// (SPEC §5 lifecycle); the timeout sends SIGTERM, which is a failure (A59).
+function endedByStop(exit: ProgramExit): boolean {
+  return (
+    exit.kind === 'signalled' &&
+    (exit.signal === 'SIGINT' || exit.signal === 'SIGKILL')
+  );
 }
 
 // SIGINT comes only from close() or the daemon's stop (SPEC §5), so a

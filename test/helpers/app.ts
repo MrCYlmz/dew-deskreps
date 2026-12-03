@@ -95,12 +95,7 @@ export async function openTestApp(
   const repository = await openJsonStore({ dataDir, clock });
   let config = options.config ?? testConfig;
   const logger = new RecordingLogger();
-  // Created when the daemon starts, which the no-tab grace period counts
-  // from (FR-9).
-  const events = createEventHub({
-    clock,
-    onNoTabAfterGrace: () => undefined,
-  });
+  const events = createEventHub({ clock });
   const notifier = new FakeNotifier();
   const sound = new FakeSoundPlayer();
   const reminders = createReminderService({

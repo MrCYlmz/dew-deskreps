@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from 'vitest';
+import { z } from 'zod';
 
+import { WarningCodeSchema } from '../../src/api/contract.js';
 import { startScheduler } from '../../src/daemon/scheduler.js';
 import type { LiveUpdates } from '../../src/domain/ports.js';
 import { MINUTE, openTestApp, type TestApp } from '../helpers/app.js';
@@ -12,10 +14,12 @@ import {
   type EventStream,
 } from '../helpers/sse.js';
 
-// GH-22 ACs 9 and 10: the no-tab warning (FR-9, A31) and what the hub in
-// src/api/sse.ts offers #4. The grace period is the 60 s of SPEC §3.3.
+// GH-22 AC 10: what the hub in src/api/sse.ts offers #4. GH-49 AC 5: the
+// no-tab warning of GH-22 AC 9 is gone (FR-9; A31 retired).
 
-const GRACE_MS = 60_000;
+// The grace period after which GH-22 raised the warning (SPEC §3.3 before
+// v0.8).
+const FORMER_GRACE_MS = 60_000;
 
 let harness: TestApp | undefined;
 const streams: EventStream[] = [];
@@ -45,46 +49,45 @@ async function tab(app: TestApp): Promise<EventStream> {
   return stream;
 }
 
+// Read without the contract schema, so a code the contract no longer has
+// shows as itself instead of a parse error.
+const WarningCodesSchema = z.object({
+  warnings: z.array(z.object({ code: z.string() })),
+});
+
 async function warningCodes(app: TestApp): Promise<string[]> {
-  return (await app.state()).warnings.map(({ code }) => code);
+  const response = await app.send('/api/state');
+  expect(response.status).toBe(200);
+  return WarningCodesSchema.parse(await response.json()).warnings.map(
+    ({ code }) => code,
+  );
 }
 
-describe('AC 9: no tab connected (FR-9, A31)', () => {
-  test('no_tab_connected is set 60 s after the start when no client has connected', async () => {
+describe('GH-49 AC 5: no no-tab warning (FR-9)', () => {
+  test('no client connected in the first minute after the start raises no warning, then or later', async () => {
     const app = await open();
 
-    await app.clock.runFor(GRACE_MS - 1);
-    expect(await warningCodes(app)).not.toContain('no_tab_connected');
+    await app.clock.runFor(FORMER_GRACE_MS);
+    expect(await warningCodes(app)).toEqual([]);
 
-    await app.clock.runFor(1);
-    expect(await warningCodes(app)).toEqual(['no_tab_connected']);
-  });
-
-  test('a client connected through the grace period keeps the warning away', async () => {
-    const app = await open();
-    await tab(app);
-
-    await app.clock.runFor(2 * GRACE_MS);
-
+    await app.clock.runFor(10 * MINUTE);
     expect(await warningCodes(app)).toEqual([]);
   });
 
-  test('a client that connected and left within the grace period keeps the warning away', async () => {
+  test('a client that connected and left raises no warning', async () => {
     const app = await open();
-    await app.clock.runFor(10_000);
+    await app.clock.runFor(FORMER_GRACE_MS);
     const stream = await connectTab(app);
-    await app.clock.runFor(10_000);
     await stream.close();
 
-    await app.clock.runFor(2 * GRACE_MS);
+    await app.clock.runFor(5 * MINUTE);
 
     expect(await warningCodes(app)).toEqual([]);
   });
 
-  test('a client connecting clears the warning and is sent the state without it', async () => {
+  test('a client connecting after the first minute gets one state event, without warnings', async () => {
     const app = await open();
-    await app.clock.runFor(GRACE_MS);
-    expect(await warningCodes(app)).toEqual(['no_tab_connected']);
+    await app.clock.runFor(FORMER_GRACE_MS);
 
     const stream = await openEventStream(app);
     streams.push(stream);
@@ -95,19 +98,12 @@ describe('AC 9: no tab connected (FR-9, A31)', () => {
       ...(await stream.eventsSoFar()),
     ]);
 
-    expect(await warningCodes(app)).toEqual([]);
-    expect(sent.at(-1)).toEqual(await app.state());
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.warnings).toEqual([]);
   });
 
-  test('the warning does not return when the last client disconnects', async () => {
-    const app = await open();
-    await app.clock.runFor(GRACE_MS);
-    const stream = await connectTab(app);
-    await stream.close();
-
-    await app.clock.runFor(5 * MINUTE);
-
-    expect(await warningCodes(app)).toEqual([]);
+  test('the contract has no no_tab_connected warning code', () => {
+    expect(WarningCodeSchema.safeParse('no_tab_connected').success).toBe(false);
   });
 });
 
@@ -167,55 +163,6 @@ describe('AC 10: what the hub offers #4 through the LiveUpdates port', () => {
     liveUpdates(app).openLogForm('0d9b7c6a-4e3f-4a2b-8c1d-9e8f7a6b5c4d');
 
     expect(await app.state()).toEqual(before);
-  });
-
-  test('warnNoTab sets no_tab_connected within the grace period', async () => {
-    const app = await open();
-
-    liveUpdates(app).warnNoTab();
-
-    expect(await warningCodes(app)).toEqual(['no_tab_connected']);
-  });
-
-  test('a client connecting clears the warning warnNoTab set', async () => {
-    const app = await open();
-    await app.clock.runFor(GRACE_MS);
-    const stream = await connectTab(app);
-    await stream.close();
-
-    liveUpdates(app).warnNoTab();
-    expect(await warningCodes(app)).toEqual(['no_tab_connected']);
-    await tab(app);
-
-    expect(await warningCodes(app)).toEqual([]);
-  });
-});
-
-// Fix round 1, B1: a HEAD request is not a tab (SR-3, FR-9).
-describe('HEAD /api/events and the no-tab warning', () => {
-  function head(app: TestApp): Promise<Response> {
-    return app.send('/api/events', {
-      method: 'HEAD',
-      headers: { 'sec-fetch-site': 'same-origin' },
-    });
-  }
-
-  test('a HEAD request within the grace period does not keep the warning away', async () => {
-    const app = await open();
-    await head(app);
-
-    await app.clock.runFor(GRACE_MS);
-
-    expect(await warningCodes(app)).toEqual(['no_tab_connected']);
-  });
-
-  test('a HEAD request does not clear the warning', async () => {
-    const app = await open();
-    await app.clock.runFor(GRACE_MS);
-
-    await head(app);
-
-    expect(await warningCodes(app)).toEqual(['no_tab_connected']);
   });
 });
 

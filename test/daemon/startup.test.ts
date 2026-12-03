@@ -43,7 +43,6 @@ import {
   answersVersion,
   FakePrograms,
   onlyOne,
-  splitAtDashes,
 } from '../helpers/fake-programs.js';
 import {
   clearForeignOwners,
@@ -88,7 +87,8 @@ interface Folders {
   root: string;
   dataDir: string;
   stateDir: string;
-  // Holds notify-send, pw-play and paplay; the default PATH of a run.
+  // Holds notify-send, pw-play, paplay and xdg-open; the default PATH of a
+  // run.
   toolsDir: string;
 }
 
@@ -145,7 +145,7 @@ async function folders(): Promise<Folders> {
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   const toolsDir = join(root, 'bin');
   await mkdir(toolsDir, { mode: 0o700 });
-  for (const tool of ['notify-send', 'pw-play', 'paplay']) {
+  for (const tool of ['notify-send', 'pw-play', 'paplay', 'xdg-open']) {
     await executable(join(toolsDir, tool));
   }
   return {
@@ -971,7 +971,7 @@ describe('a clean stop with tabs connected (GH-22 AC 12)', () => {
     expect(started.clock.intervals()).toEqual([]);
   });
 
-  test('after a stop within the no-tab grace period no timer is left on the clock', async () => {
+  test('after a stop within the first minute no timer is left on the clock', async () => {
     const where = await folders();
     const started = await startLoaded(where);
 
@@ -1097,16 +1097,22 @@ describe('restart (GH-21 AC 15, FR-27)', () => {
   });
 });
 
-// GH-4 ACs 3, 5, 7, 16 and 17 (SPEC §5, SR-10, SR-13): the tools looked up at
+// GH-4 ACs 3, 5, 7 and 16 (SPEC §5, SR-10, SR-13): the tools looked up at
 // startup, the warnings they add, and the notification and sound processes of
-// a running daemon. Every program is a fake; the first reminder is due 60 min
-// after the start, on a scheduler tick.
+// a running daemon. GH-49 ACs 2–5: the body click with no tab connected opens
+// the browser with xdg-open, and the no-tab hint is gone (FR-9, A58, A59).
+// Every program is a fake; the first reminder is due 60 min after the start,
+// on a scheduler tick.
 
 const BUNDLED_REMINDER = resolve(
   import.meta.dirname,
   '../../assets/sounds/reminder.oga',
 );
-const NO_TAB_GRACE_MS = 60_000;
+// The grace period after which GH-4 showed the no-tab hint (SPEC §3.3 before
+// v0.8).
+const FORMER_GRACE_MS = 60_000;
+// SPEC §5 (A18): every short-lived child process.
+const CHILD_TIMEOUT_MS = 5_000;
 
 describe('desktop notifications and sound (GH-4)', () => {
   async function withExercise(where: Folders): Promise<void> {
@@ -1278,42 +1284,253 @@ describe('desktop notifications and sound (GH-4)', () => {
     ).toEqual([]);
   });
 
-  test('with no tab connected 60 s after start, the no-tab hint is shown once, with the bound port (AC 17)', async () => {
-    const where = await folders();
-    const started = await startLoaded(where);
-
-    await started.clock.runFor(NO_TAB_GRACE_MS - 15_000);
-    await settle();
-    expect(started.programs.hints()).toEqual([]);
-
-    await started.clock.runFor(15_000);
-    await settle();
-    const hint = onlyOne(started.programs.hints());
-    expect(splitAtDashes(hint.args).positional).toEqual([
-      'No DeskReps tab open',
-      `Open http://127.0.0.1:${String(started.port)} in a pinned tab to log from notifications.`,
-    ]);
-
-    await started.clock.runFor(10 * MINUTE);
-    await settle();
-    expect(started.programs.hints()).toHaveLength(1);
-  });
-
-  test('a tab connected within 60 s of the start means no no-tab hint (AC 17)', async () => {
-    const where = await folders();
-    const started = await startLoaded(where);
-    const response = await fetch(url(started.port, '/api/events'), {
+  // A tab holding GET /api/events open, read event by event.
+  async function openTab(port: number) {
+    const response = await fetch(url(port, '/api/events'), {
       headers: { accept: 'text/event-stream' },
     });
     expect(response.status).toBe(200);
-    const tab = response.body?.getReader();
-    await tab?.read();
+    const body: ReadableStream<Uint8Array> | null = response.body;
+    if (body === null) throw new Error('the event stream has no body');
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffered = '';
 
-    await started.clock.runFor(NO_TAB_GRACE_MS + 15_000);
+    async function nextEvent(): Promise<{ name: string; data: unknown }> {
+      for (;;) {
+        const end = buffered.indexOf('\n\n');
+        if (end !== -1) {
+          const frame = buffered.slice(0, end);
+          buffered = buffered.slice(end + 2);
+          // A comment frame, the heartbeat.
+          if (frame.startsWith(':')) continue;
+          const field = (name: string) =>
+            frame
+              .split('\n')
+              .find((line) => line.startsWith(`${name}:`))
+              ?.slice(name.length + 1)
+              .trim();
+          const data: unknown = JSON.parse(field('data') ?? 'null');
+          return { name: field('event') ?? '', data };
+        }
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error('the event stream ended');
+        buffered += decoder.decode(chunk.value, { stream: true });
+      }
+    }
+
+    // The events up to and including the first one named `last`.
+    async function eventsUntil(
+      last: string,
+    ): Promise<{ name: string; data: unknown }[]> {
+      const events = [];
+      for (;;) {
+        const event = await nextEvent();
+        events.push(event);
+        if (event.name === last) return events;
+      }
+    }
+
+    return { eventsUntil, close: () => reader.cancel() };
+  }
+
+  async function postEmpty(port: number, path: string): Promise<number> {
+    const response = await fetch(url(port, path), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    return response.status;
+  }
+
+  async function clickedWithNoTab(
+    where: Folders,
+    options: StartOptions = {},
+  ): Promise<Started & { port: number; reminderId: string }> {
+    await withExercise(where);
+    const started = await startLoaded(where, options);
+    await untilFirstFire(started);
+    const { openReminder } = await stateOf(started.port);
+    if (openReminder === null) throw new Error('no reminder fired');
+    onlyOne(started.programs.notifications()).choose('default');
+    await settle();
+    return { ...started, reminderId: openReminder.id };
+  }
+
+  test('no notification but the reminder one is shown in the first 10 min with no tab connected (GH-49 AC 5)', async () => {
+    const where = await folders();
+    const started = await startLoaded(where);
+
+    await started.clock.runFor(FORMER_GRACE_MS + 10 * MINUTE);
     await settle();
 
-    expect(started.programs.hints()).toEqual([]);
-    await tab?.cancel();
+    expect(started.programs.otherNotifications()).toEqual([]);
+    expect(await warningCodes(started.port)).toEqual([]);
+  });
+
+  test('a body click with no tab connected runs xdg-open by its path found in PATH, with the bound port and the short-lived timeout (GH-49 AC 2)', async () => {
+    const where = await folders();
+    const started = await clickedWithNoTab(where);
+
+    const browserOpen = onlyOne(started.programs.browserOpens());
+    expect(browserOpen.file).toBe(join(where.toolsDir, 'xdg-open'));
+    expect(browserOpen.args).toEqual([
+      `http://127.0.0.1:${String(started.port)}`,
+    ]);
+    expect(browserOpen.options.timeoutMs).toBe(CHILD_TIMEOUT_MS);
+    expect(started.programs.otherNotifications()).toEqual([]);
+    expect(await warningCodes(started.port)).toEqual([]);
+  });
+
+  test('the tab the browser opens gets the state, then openLogForm for the clicked reminder (GH-49 AC 3)', async () => {
+    const where = await folders();
+    const started = await clickedWithNoTab(where);
+    onlyOne(started.programs.browserOpens()).end({
+      kind: 'exited',
+      code: 0,
+      stdout: '',
+    });
+    await settle();
+
+    const tab = await openTab(started.port);
+    const [first] = await tab.eventsUntil('state');
+    await settle();
+    // A change after the connect, so the events before it are all there are.
+    expect(
+      await postEmpty(
+        started.port,
+        `/api/reminders/${started.reminderId}/snooze`,
+      ),
+    ).toBe(200);
+    const after = await tab.eventsUntil('changed');
+    await tab.close();
+
+    expect(first?.name).toBe('state');
+    expect(after[0]).toEqual({
+      name: 'openLogForm',
+      data: { reminderId: started.reminderId },
+    });
+    expect(after.filter(({ name }) => name === 'openLogForm')).toHaveLength(1);
+  });
+
+  test('an xdg-open that exits non-zero is logged, and the tab that connects gets no openLogForm (GH-49 AC 4)', async () => {
+    const where = await folders();
+    const started = await clickedWithNoTab(where);
+    const warnLinesBefore = started.logger.messages('warn').length;
+    onlyOne(started.programs.browserOpens()).end({
+      kind: 'exited',
+      code: 3,
+      stdout: '',
+    });
+    await settle();
+
+    const tab = await openTab(started.port);
+    await tab.eventsUntil('state');
+    await settle();
+    expect(
+      await postEmpty(
+        started.port,
+        `/api/reminders/${started.reminderId}/snooze`,
+      ),
+    ).toBe(200);
+    const after = await tab.eventsUntil('changed');
+    await tab.close();
+
+    expect(after.filter(({ name }) => name === 'openLogForm')).toEqual([]);
+    expect(started.logger.messages('warn')).toHaveLength(warnLinesBefore + 1);
+    expect(started.programs.otherNotifications()).toEqual([]);
+    expect(await warningCodes(started.port)).toEqual([]);
+  });
+
+  test('a missing xdg-open is logged at startup, adds no warning, and a body click starts nothing (GH-49 AC 2, A59)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const toolPath = await toolsOnly(where, 'notify-send', 'pw-play');
+    const started = await startLoaded(where, { toolPath });
+    expect(
+      started.logger
+        .messages('warn')
+        .filter((line) => line.includes('xdg-open')),
+    ).toHaveLength(1);
+    expect(await warningCodes(started.port)).toEqual([]);
+
+    await untilFirstFire(started);
+    onlyOne(started.programs.notifications()).choose('default');
+    await settle();
+
+    expect(started.programs.browserOpens()).toEqual([]);
+    expect(started.programs.otherNotifications()).toEqual([]);
+  });
+
+  test('a stop while xdg-open runs ends it, and no timer is left on the clock (GH-49, SPEC §5 lifecycle)', async () => {
+    const where = await folders();
+    const started = await clickedWithNoTab(where);
+    const browserOpen = onlyOne(started.programs.browserOpens());
+
+    started.process.emit('SIGTERM');
+    const code = await started.run.exited;
+
+    expect(code).toBe(0);
+    expect(browserOpen.ended).toBe(true);
+    expect(started.clock.intervals()).toEqual([]);
+  });
+
+  function linesNaming(started: Started, text: string): string[] {
+    return [
+      ...started.logger.messages('warn'),
+      ...started.logger.messages('error'),
+    ].filter((line) => line.includes(text));
+  }
+
+  test('an xdg-open the stop ends with SIGINT logs no failure (GH-49 AC 4, SPEC §5 lifecycle)', async () => {
+    const where = await folders();
+    const started = await clickedWithNoTab(where);
+    const browserOpen = onlyOne(started.programs.browserOpens());
+
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    expect(browserOpen.signals).toEqual(['SIGINT']);
+    expect(linesNaming(started, 'xdg-open')).toEqual([]);
+  });
+
+  test('an xdg-open the stop has to kill with SIGKILL logs no failure (GH-49 AC 4, SPEC §5 lifecycle)', async () => {
+    const where = await folders();
+    const started = await clickedWithNoTab(where);
+    const browserOpen = onlyOne(started.programs.browserOpens());
+    browserOpen.hangs = true;
+
+    started.process.emit('SIGTERM');
+    let exitedWith: number | undefined;
+    void started.run.exited.then((code) => {
+      exitedWith = code;
+    });
+    // The stop waits on the injected clock before it escalates.
+    for (let ms = 0; ms < 10_000 && exitedWith === undefined; ms += 1_000) {
+      await settle();
+      await started.clock.runFor(1_000);
+      await settle();
+    }
+    expect(await started.run.exited).toBe(0);
+
+    expect(browserOpen.signals).toContain('SIGKILL');
+    expect(linesNaming(started, 'xdg-open')).toEqual([]);
+  });
+
+  test('a stop with a handoff pending leaves no timer on the clock (GH-49, A58)', async () => {
+    const where = await folders();
+    const started = await clickedWithNoTab(where);
+    onlyOne(started.programs.browserOpens()).end({
+      kind: 'exited',
+      code: 0,
+      stdout: '',
+    });
+    await settle();
+
+    started.process.emit('SIGTERM');
+    await started.run.exited;
+
+    expect(started.clock.intervals()).toEqual([]);
   });
 });
 
@@ -1323,9 +1540,6 @@ describe('desktop notifications and sound (GH-4)', () => {
 // state warning). The bounded wait is timed by the injected clock.
 
 describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
-  // GH-22: no_tab_connected comes 60 s after the start, before the first fire.
-  const NO_TAB = 'no_tab_connected';
-
   async function firedDaemon(
     options: StartOptions & { soundFile?: string } = {},
   ): Promise<Started & { port: number; where: Folders; reminderId: string }> {
@@ -1356,10 +1570,8 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
     return StateResponseSchema.parse(await response.json());
   }
 
-  async function warningsBesidesNoTab(port: number): Promise<string[]> {
-    return (await stateOf(port)).warnings
-      .map(({ code }) => code)
-      .filter((code) => code !== NO_TAB);
+  async function warningCodes(port: number): Promise<string[]> {
+    return (await stateOf(port)).warnings.map(({ code }) => code);
   }
 
   async function storedData(where: Folders): Promise<DataFile> {
@@ -1497,7 +1709,6 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
         const started = await firedDaemon();
         const notification = onlyOne(started.programs.notifications());
         notification.hangs = true;
-        const hintsBefore = started.programs.hints().length;
         const before = await storedData(started.where);
 
         // In the same turn as the signal: before the stop has closed anything.
@@ -1506,7 +1717,8 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
         await stopWithin(started, 10_000);
 
         expect(await storedData(started.where)).toEqual(before);
-        expect(started.programs.hints()).toHaveLength(hintsBefore);
+        expect(started.programs.otherNotifications()).toEqual([]);
+        expect(started.programs.browserOpens()).toEqual([]);
       },
     );
   });
@@ -1526,7 +1738,7 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
         'pending',
       );
       expect(programs.sounds()).toHaveLength(1);
-      expect(await warningsBesidesNoTab(started.port)).toEqual([]);
+      expect(await warningCodes(started.port)).toEqual([]);
     });
 
     test('a sound player failing on an existing file: no warning and no retry (AC 8)', async () => {
@@ -1543,7 +1755,7 @@ describe('desktop programs at failure and stop (GH-4 ACs 8, 9, 13, 16)', () => {
       await settle();
 
       expect(onlyOne(programs.sounds()).args.at(-1)).toBe(soundFile);
-      expect(await warningsBesidesNoTab(started.port)).toEqual([]);
+      expect(await warningCodes(started.port)).toEqual([]);
     });
   });
 });
