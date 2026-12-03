@@ -1074,6 +1074,66 @@ describe('An open edit form while the list changes (AC 9, UI draft §3.7)', () =
     expect(logFields(entryEditForm('10:35')).amount()).toHaveValue(30);
   });
 
+  it('lets untouched fields follow a refetch of its entry, and sends only the touched one', async () => {
+    const user = userEvent.setup();
+    const daemon = withEntries();
+    await renderToday(daemon);
+
+    const fields = await openEdit(user);
+    await replaceValue(user, fields.amount(), '30');
+    daemon.entries = [
+      {
+        ...pushUpsAt1035,
+        exerciseId: PLANK_ID,
+        sets: 3,
+        note: 'Changed elsewhere',
+      },
+      plankAt0958,
+      pushUpsAt0840,
+    ];
+    await daemon.sendChanged('entries');
+
+    await waitFor(() => {
+      expect(fields.note()).toHaveValue('Changed elsewhere');
+    });
+    expect(fields.exercise()).toHaveValue(PLANK_ID);
+    expect(fields.sets()).toHaveValue(3);
+    expect(fields.time()).toHaveValue('10:35');
+    expect(fields.amount()).toHaveValue(30);
+
+    await user.click(save());
+
+    expect(daemon.api.updateEntry.mock.calls).toStrictEqual([
+      [ENTRY_1035_ID, { amount: 30 }],
+    ]);
+  });
+
+  it('keeps a touched field as typed when a refetch changes it, and sends it', async () => {
+    const user = userEvent.setup();
+    const daemon = withEntries();
+    await renderToday(daemon);
+
+    const fields = await openEdit(user);
+    await replaceValue(user, fields.note(), 'Mine');
+    daemon.entries = [
+      { ...pushUpsAt1035, amount: 22, note: 'Theirs' },
+      plankAt0958,
+      pushUpsAt0840,
+    ];
+    await daemon.sendChanged('entries');
+
+    await waitFor(() => {
+      expect(fields.amount()).toHaveValue(22);
+    });
+    expect(fields.note()).toHaveValue('Mine');
+
+    await user.click(save());
+
+    expect(daemon.api.updateEntry.mock.calls).toStrictEqual([
+      [ENTRY_1035_ID, { note: 'Mine' }],
+    ]);
+  });
+
   it('closes when its entry leaves the list and announces it', async () => {
     const user = userEvent.setup();
     const daemon = withEntries();
