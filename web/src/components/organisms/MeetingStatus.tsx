@@ -10,7 +10,7 @@ export function MeetingStatus({ detail }: MeetingStatusProps) {
     <section>
       <h2 class="visually-hidden">Meeting</h2>
       <p class="meeting-status__text">
-        <strong class="meeting-status__lead">In meeting</strong>
+        <span class="meeting-status__lead">In meeting</span>
         {detail}
       </p>
     </section>
