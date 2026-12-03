@@ -13,6 +13,8 @@ interface TodayLayoutProps {
   log: ComponentChildren;
   pause: ComponentChildren;
   missed: ComponentChildren;
+  // Today's entries, the record, last (GH-7 UI draft §3.1).
+  entries: ComponentChildren;
   announcer: ComponentChildren;
 }
 
@@ -26,6 +28,7 @@ export function TodayLayout({
   log,
   pause,
   missed,
+  entries,
   announcer,
 }: TodayLayoutProps) {
   const pauseRef = useRef<HTMLDivElement | null>(null);
@@ -49,6 +52,7 @@ export function TodayLayout({
       {log}
       <div ref={pauseRef}>{pause}</div>
       {missed}
+      {entries}
       {announcer}
     </>
   );

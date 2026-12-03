@@ -3,9 +3,11 @@ import {
   ChangedEventSchema,
   ConfigResponseSchema,
   DoneResponseSchema,
+  EntriesResponseSchema,
   ErrorBodySchema,
   ExercisesResponseSchema,
   OpenLogFormEventSchema,
+  PatchEntryResponseSchema,
   PatchExerciseResponseSchema,
   PauseResponseSchema,
   PostEntriesResponseSchema,
@@ -18,8 +20,12 @@ import {
   type ChangedEvent,
   type ConfigResponse,
   type DoneResponse,
+  type EntriesQuery,
+  type EntriesResponse,
   type ErrorCode,
   type ExercisesResponse,
+  type PatchEntryRequest,
+  type PatchEntryResponse,
   type PatchExerciseRequest,
   type PatchExerciseResponse,
   type PauseRequest,
@@ -81,13 +87,20 @@ export interface ApiClient {
     request: PatchExerciseRequest,
   ): Promise<PatchExerciseResponse>;
   logEntries(request: PostEntriesRequest): Promise<PostEntriesResponse>;
+  // One page of entries; `from` and `to` are local dates, YYYY-MM-DD.
+  getEntries(query: EntriesQuery): Promise<EntriesResponse>;
+  updateEntry(
+    entryId: string,
+    request: PatchEntryRequest,
+  ): Promise<PatchEntryResponse>;
+  deleteEntry(entryId: string): Promise<void>;
   pause(request: PauseRequest): Promise<PauseResponse>;
   resume(): Promise<void>;
   // Opens the one EventSource; the returned function closes it.
   subscribe(handlers: EventHandlers): () => void;
 }
 
-type WriteMethod = 'POST' | 'PATCH';
+type WriteMethod = 'POST' | 'PATCH' | 'DELETE';
 
 async function send(
   path: string,
@@ -138,6 +151,10 @@ async function request<Schema extends z.ZodType>(
   const parsed = schema.safeParse(await readJson(response));
   if (!parsed.success) throw new ApiError({ kind: 'unreadable' });
   return parsed.data;
+}
+
+function entryPath(entryId: string): string {
+  return `/api/entries/${encodeURIComponent(entryId)}`;
 }
 
 function reminderPath(reminderId: string, action: string): string {
@@ -197,6 +214,25 @@ export function createApiClient(): ApiClient {
       ),
     logEntries: (entriesRequest) =>
       request(PostEntriesResponseSchema, '/api/entries', entriesRequest),
+    getEntries: (entriesQuery) => {
+      const query = new URLSearchParams();
+      for (const [name, value] of Object.entries(entriesQuery)) {
+        if (value !== undefined) query.set(name, String(value));
+      }
+      return request(EntriesResponseSchema, `/api/entries?${query.toString()}`);
+    },
+    updateEntry: (entryId, entryRequest) =>
+      request(
+        PatchEntryResponseSchema,
+        entryPath(entryId),
+        entryRequest,
+        'PATCH',
+      ),
+    async deleteEntry(entryId) {
+      // 204 with no body.
+      const response = await send(entryPath(entryId), {}, 'DELETE');
+      if (!response.ok) throw await failureOf(response);
+    },
     pause: (pauseRequest) =>
       request(PauseResponseSchema, '/api/pause', pauseRequest),
     async resume() {
