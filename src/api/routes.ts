@@ -21,6 +21,7 @@ import {
   ResumeRequestSchema,
   SkipRequestSchema,
   SnoozeRequestSchema,
+  StatsQuerySchema,
   type ConfigResponse,
   type DoneResponse,
   type EntriesResponse,
@@ -34,11 +35,13 @@ import {
   type SkipResponse,
   type SnoozeResponse,
   type StateResponse,
+  type StatsResponse,
 } from './contract.js';
 import {
   entryResponse,
   exerciseResponse,
   reminderResponse,
+  statsResponse,
 } from './responses.js';
 import type { EventHub } from './sse.js';
 import { plainMessages, rejectInvalid } from './validation.js';
@@ -192,6 +195,15 @@ export function registerRoutes(
         reminders: page.items.map(reminderResponse),
         total: page.total,
       };
+      return c.json(body);
+    },
+  );
+
+  app.get(
+    '/api/stats',
+    zValidator('query', StatsQuerySchema, rejectInvalid, plainMessages),
+    (c) => {
+      const body: StatsResponse = statsResponse(reminders.stats());
       return c.json(body);
     },
   );
