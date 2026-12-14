@@ -3663,6 +3663,25 @@ describe('GH-55: browser notifications from the open tab', () => {
       expect(app.notifier.shown).toHaveLength(1);
       expect(app.notifier.last().open).toBe(true);
     });
+    // decisions.md: the browser notification the left tab showed may still
+    // be on screen, so the reminder never shows twice (AC 3).
+    test('a nag that goes to the desktop after the tab that showed the reminder left sends closeNotification to every connected tab', async () => {
+      const app = await open();
+      const left = await connectTab(app, { showsNotifications: true });
+      const without = await plainTab(app);
+      const fired = await fireFirst(app);
+      await left.close();
+      await without.eventsSoFar();
+
+      await tickMinutes(app, [NAG_MINUTES]);
+      await settle();
+
+      const events = await without.eventsSoFar();
+      expect(app.notifier.shown).toHaveLength(1);
+      expect(app.notifier.last().open).toBe(true);
+      expect(closedNotifications(events)).toEqual([{ reminderId: fired.id }]);
+      expect(shownNotifications(events)).toEqual([]);
+    });
   });
 
   describe('sound stays with the daemon (AC 7, SPEC §5)', () => {
