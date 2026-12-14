@@ -1285,8 +1285,9 @@ describe('desktop notifications and sound (GH-4)', () => {
   });
 
   // A tab holding GET /api/events open, read event by event.
-  async function openTab(port: number) {
-    const response = await fetch(url(port, '/api/events'), {
+  // `query` as it is appended to the path, `?` included.
+  async function openTab(port: number, query = '') {
+    const response = await fetch(url(port, `/api/events${query}`), {
       headers: { accept: 'text/event-stream' },
     });
     expect(response.status).toBe(200);
@@ -1296,7 +1297,10 @@ describe('desktop notifications and sound (GH-4)', () => {
     const decoder = new TextDecoder();
     let buffered = '';
 
-    async function nextEvent(): Promise<{ name: string; data: unknown }> {
+    // Undefined once the daemon ended the stream.
+    async function nextEvent(): Promise<
+      { name: string; data: unknown } | undefined
+    > {
       for (;;) {
         const end = buffered.indexOf('\n\n');
         if (end !== -1) {
@@ -1313,8 +1317,9 @@ describe('desktop notifications and sound (GH-4)', () => {
           const data: unknown = JSON.parse(field('data') ?? 'null');
           return { name: field('event') ?? '', data };
         }
-        const chunk = await reader.read();
-        if (chunk.done) throw new Error('the event stream ended');
+        // The stop may close the socket before the stream's last chunk.
+        const chunk = await reader.read().catch(() => undefined);
+        if (chunk === undefined || chunk.done) return undefined;
         buffered += decoder.decode(chunk.value, { stream: true });
       }
     }
@@ -1326,12 +1331,25 @@ describe('desktop notifications and sound (GH-4)', () => {
       const events = [];
       for (;;) {
         const event = await nextEvent();
+        if (event === undefined) throw new Error('the event stream ended');
         events.push(event);
         if (event.name === last) return events;
       }
     }
 
-    return { eventsUntil, close: () => reader.cancel() };
+    // Every event left until the daemon ends the stream.
+    async function eventsUntilEnd(): Promise<
+      { name: string; data: unknown }[]
+    > {
+      const events = [];
+      for (;;) {
+        const event = await nextEvent();
+        if (event === undefined) return events;
+        events.push(event);
+      }
+    }
+
+    return { eventsUntil, eventsUntilEnd, close: () => reader.cancel() };
   }
 
   async function postEmpty(port: number, path: string): Promise<number> {
@@ -1531,6 +1549,92 @@ describe('desktop notifications and sound (GH-4)', () => {
     await started.run.exited;
 
     expect(started.clock.intervals()).toEqual([]);
+  });
+
+  // GH-55: the wiring of the browser notification (FR-7, SPEC §5, A60).
+  const SHOWS_NOTIFICATIONS = '?notifications=on';
+  // The desktop texts of FR-7, which the browser notification repeats (A61).
+  const TITLE = 'Time to move';
+  const PUSH_UPS_BODY = 'Push-ups: 15 reps?\nClick to log something else.';
+
+  async function reminderIdOf(port: number): Promise<string> {
+    const { openReminder } = await stateOf(port);
+    if (openReminder === null) throw new Error('no reminder fired');
+    return openReminder.id;
+  }
+
+  // The browser notification events a tab got, read until the stop ended
+  // its stream.
+  async function notificationEventsUpToStop(
+    started: Started,
+    tab: Awaited<ReturnType<typeof openTab>>,
+  ): Promise<{ name: string; data: unknown }[]> {
+    started.process.emit('SIGTERM');
+    const events = await tab.eventsUntilEnd();
+    expect(await started.run.exited).toBe(0);
+    return events.filter(
+      ({ name }) => name === 'showNotification' || name === 'closeNotification',
+    );
+  }
+
+  test('with a tab that can show notifications connected, a fire runs no notify-send, plays the sound and sends the tab showNotification (GH-55 AC 3, AC 7)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const started = await startLoaded(where);
+    const tab = await openTab(started.port, SHOWS_NOTIFICATIONS);
+    await tab.eventsUntil('state');
+
+    await untilFirstFire(started);
+    await untilSounds(started, 1);
+    const reminderId = await reminderIdOf(started.port);
+    const events = await notificationEventsUpToStop(started, tab);
+
+    expect(events[0]).toEqual({
+      name: 'showNotification',
+      data: { reminderId, title: TITLE, body: PUSH_UPS_BODY },
+    });
+    expect(started.programs.notifications()).toEqual([]);
+    expect(started.programs.sounds()).toHaveLength(1);
+  });
+
+  test('with notify-send missing, a tab that can show notifications still gets showNotification (GH-55, SPEC §5)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const toolPath = await toolsOnly(where, 'pw-play');
+    const started = await startLoaded(where, { toolPath });
+    const tab = await openTab(started.port, SHOWS_NOTIFICATIONS);
+    await tab.eventsUntil('state');
+
+    await untilFirstFire(started);
+    await untilSounds(started, 1);
+    const reminderId = await reminderIdOf(started.port);
+    const events = await notificationEventsUpToStop(started, tab);
+
+    expect(events[0]).toEqual({
+      name: 'showNotification',
+      data: { reminderId, title: TITLE, body: PUSH_UPS_BODY },
+    });
+  });
+
+  test('a stop sends the tab closeNotification for the open reminder before its stream ends (GH-55 AC 6, SPEC §5)', async () => {
+    const where = await folders();
+    await withExercise(where);
+    const started = await startLoaded(where);
+    const tab = await openTab(started.port, SHOWS_NOTIFICATIONS);
+    await tab.eventsUntil('state');
+    await untilFirstFire(started);
+    await untilSounds(started, 1);
+    const reminderId = await reminderIdOf(started.port);
+
+    const events = await notificationEventsUpToStop(started, tab);
+
+    expect(events).toEqual([
+      {
+        name: 'showNotification',
+        data: { reminderId, title: TITLE, body: PUSH_UPS_BODY },
+      },
+      { name: 'closeNotification', data: { reminderId } },
+    ]);
   });
 });
 

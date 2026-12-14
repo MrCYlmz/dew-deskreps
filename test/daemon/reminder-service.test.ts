@@ -41,9 +41,11 @@ import { FakeNotifier, FakeSoundPlayer } from '../helpers/fake-desktop.js';
 import { RecordingLogger } from '../helpers/recording-logger.js';
 import {
   changedKinds,
+  closedNotifications,
   connectTab,
   openEventStream,
   settle,
+  shownNotifications,
   stateEvents,
   type EventStream,
   type SentEvent,
@@ -3397,5 +3399,411 @@ describe('log lines of nags and missed (GH-8 AC 10, SR-19)', () => {
       expect(message).not.toContain('Push-ups');
       expect(message).not.toContain('starting amount');
     }
+  });
+});
+
+// GH-55 ACs 2–4, 6 and 7: with a tab connected that can show notifications,
+// a fire or nag goes to the tabs as showNotification instead of notify-send;
+// wherever the desktop notification closes, every tab gets closeNotification
+// (FR-7, FR-12, SPEC §5, §7, A60, A61).
+
+// The desktop texts of FR-7 (GH-4 UI draft), which the browser notification
+// repeats (A61).
+const TITLE = 'Time to move';
+const PUSH_UPS_BODY = 'Push-ups: 15 reps?\nClick to log something else.';
+
+describe('GH-55: browser notifications from the open tab', () => {
+  const streams: EventStream[] = [];
+
+  afterEach(async () => {
+    for (const stream of streams.splice(0)) await stream.close();
+  });
+
+  async function notifyingTab(app: TestApp): Promise<EventStream> {
+    const stream = await connectTab(app, { showsNotifications: true });
+    streams.push(stream);
+    return stream;
+  }
+
+  async function plainTab(app: TestApp): Promise<EventStream> {
+    const stream = await connectTab(app);
+    streams.push(stream);
+    return stream;
+  }
+
+  async function shownIn(stream: EventStream) {
+    return shownNotifications(await stream.eventsSoFar());
+  }
+
+  async function closedIn(stream: EventStream) {
+    return closedNotifications(await stream.eventsSoFar());
+  }
+
+  describe('one notification per reminder (AC 2, AC 3, FR-7, A60)', () => {
+    test('with a tab that can show notifications connected, a fire runs no desktop notification and sends showNotification to that tab', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+
+      const fired = await fireFirst(app);
+
+      expect(app.notifier.shown).toEqual([]);
+      expect(await shownIn(stream)).toEqual([
+        { reminderId: fired.id, title: TITLE, body: PUSH_UPS_BODY },
+      ]);
+    });
+
+    test('every tab that can show notifications gets it once, and a tab without permission gets none', async () => {
+      const app = await open();
+      const first = await notifyingTab(app);
+      const without = await plainTab(app);
+      const second = await notifyingTab(app);
+
+      const fired = await fireFirst(app);
+
+      const expected = [
+        { reminderId: fired.id, title: TITLE, body: PUSH_UPS_BODY },
+      ];
+      expect(await shownIn(first)).toEqual(expected);
+      expect(await shownIn(second)).toEqual(expected);
+      expect(await shownIn(without)).toEqual([]);
+      expect(app.notifier.shown).toEqual([]);
+    });
+
+    test('with only tabs without permission connected, the desktop notification shows as before', async () => {
+      const app = await open();
+      const without = await plainTab(app);
+
+      await fireFirst(app);
+
+      expect(app.notifier.shown.map(({ notice }) => notice)).toEqual([
+        {
+          suggestion: { exerciseName: 'Push-ups', amount: 15, unit: 'reps' },
+          snoozeMinutes: 10,
+        },
+      ]);
+      expect(app.notifier.last().open).toBe(true);
+      expect(await shownIn(without)).toEqual([]);
+    });
+
+    test('a tab that could show notifications and left before the fire leaves the fire to the desktop notification', async () => {
+      const app = await open();
+      const left = await connectTab(app, { showsNotifications: true });
+      await left.close();
+
+      await fireFirst(app);
+
+      expect(app.notifier.shown).toHaveLength(1);
+      expect(app.notifier.last().open).toBe(true);
+    });
+
+    test('a re-fire after a snooze goes to the tab, not the desktop', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+      const fired = await fireFirst(app);
+      await app.reminders.snooze(fired.id);
+      await stream.eventsSoFar();
+
+      await tickAt(app, minutesAfter(firstDue, 10));
+      await settle();
+
+      expect(app.notifier.shown).toEqual([]);
+      expect(await shownIn(stream)).toEqual([
+        { reminderId: fired.id, title: TITLE, body: PUSH_UPS_BODY },
+      ]);
+    });
+
+    test('the re-fire at a resume goes to the tab, not the desktop', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+      const fired = await fireFirst(app);
+      await pauseFor(app, 30);
+      await settle();
+      await stream.eventsSoFar();
+      app.clock.set(minutesAfter(firstDue, 15));
+
+      await resume(app);
+      await settle();
+
+      expect(app.notifier.shown).toEqual([]);
+      expect(await shownIn(stream)).toEqual([
+        { reminderId: fired.id, title: TITLE, body: PUSH_UPS_BODY },
+      ]);
+    });
+
+    test('while paused a due reminder sends no showNotification', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+      await pauseFor(app, 120);
+
+      await tickAt(app, firstDue);
+      await settle();
+
+      expect(await shownIn(stream)).toEqual([]);
+      expect(app.notifier.shown).toEqual([]);
+    });
+
+    test('a tick before the due time sends no showNotification', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+
+      await tickAt(app, new Date(firstDue.getTime() - 15_000));
+      await settle();
+
+      expect(await shownIn(stream)).toEqual([]);
+    });
+  });
+
+  describe('the texts (AC 4, FR-7, A61)', () => {
+    test('without a usable suggestion the body is the desktop one without a suggestion', async () => {
+      const app = await open({ data: dataFile() });
+      const stream = await notifyingTab(app);
+
+      const fired = await fireFirst(app);
+
+      expect(await shownIn(stream)).toEqual([
+        {
+          reminderId: fired.id,
+          title: TITLE,
+          body: 'No exercise to suggest.\nClick to log one.',
+        },
+      ]);
+    });
+
+    test('the suggestion carries the unit of its exercise', async () => {
+      const plank = exercise({
+        name: 'Plank',
+        unit: 'seconds',
+        defaultTarget: 45,
+      });
+      const app = await open({ data: dataFile({ exercises: [plank] }) });
+      const stream = await notifyingTab(app);
+
+      await fireFirst(app);
+
+      expect((await shownIn(stream)).map(({ body }) => body)).toEqual([
+        'Plank: 45 seconds?\nClick to log something else.',
+      ]);
+    });
+
+    // A61: the browser shows them as plain text, so the markup escaping of
+    // the desktop body (SR-9) is not applied.
+    test('an exercise name with markup characters is sent unescaped', async () => {
+      const rows = exercise({ name: 'Rows & <b>curls</b>', defaultTarget: 8 });
+      const app = await open({ data: dataFile({ exercises: [rows] }) });
+      const stream = await notifyingTab(app);
+
+      await fireFirst(app);
+
+      expect((await shownIn(stream)).map(({ body }) => body)).toEqual([
+        'Rows & <b>curls</b>: 8 reps?\nClick to log something else.',
+      ]);
+    });
+  });
+
+  describe('nags (AC 3, AC 4, FR-12, A60)', () => {
+    test('a nag sends showNotification again with the texts of the fire and no closeNotification', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+      const fired = await fireFirst(app);
+      await stream.eventsSoFar();
+
+      await tickMinutes(app, [NAG_MINUTES]);
+      await settle();
+
+      const events = await stream.eventsSoFar();
+      expect(shownNotifications(events)).toEqual([
+        { reminderId: fired.id, title: TITLE, body: PUSH_UPS_BODY },
+      ]);
+      expect(closedNotifications(events)).toEqual([]);
+      expect(app.notifier.shown).toEqual([]);
+    });
+
+    test('a fire sends no closeNotification', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+
+      await fireFirst(app);
+
+      expect(await closedIn(stream)).toEqual([]);
+    });
+
+    test('a reminder shown on the desktop stays there when a tab that can show notifications connects; its next nag goes to the tab', async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      const desktop = app.notifier.last();
+
+      const stream = await notifyingTab(app);
+      await settle();
+      expect(desktop.open).toBe(true);
+      expect(await shownIn(stream)).toEqual([]);
+
+      await tickMinutes(app, [NAG_MINUTES]);
+      await settle();
+
+      expect(desktop.closed).toBe(true);
+      expect(app.notifier.shown).toHaveLength(1);
+      expect(app.notifier.open()).toEqual([]);
+      expect(await shownIn(stream)).toEqual([
+        { reminderId: fired.id, title: TITLE, body: PUSH_UPS_BODY },
+      ]);
+    });
+
+    test('a reminder shown in a tab that then left shows no desktop notification until its next nag, which goes to the desktop (SPEC §5 known limit)', async () => {
+      const app = await open();
+      const left = await connectTab(app, { showsNotifications: true });
+      await fireFirst(app);
+
+      await left.close();
+      await settle();
+      expect(app.notifier.shown).toEqual([]);
+
+      await tickMinutes(app, [NAG_MINUTES]);
+      await settle();
+
+      expect(app.notifier.shown).toHaveLength(1);
+      expect(app.notifier.last().open).toBe(true);
+    });
+  });
+
+  describe('sound stays with the daemon (AC 7, SPEC §5)', () => {
+    test('a fire shown in the tab plays the reminder sound once', async () => {
+      const app = await open();
+      await notifyingTab(app);
+
+      await fireFirst(app);
+
+      expect(app.sound.plays).toBe(1);
+      expect(app.sound.nagPlays).toBe(0);
+    });
+
+    test('a nag shown in the tab plays the nag sound once, not the reminder sound', async () => {
+      const app = await open();
+      await notifyingTab(app);
+      await fireFirst(app);
+
+      await tickMinutes(app, [NAG_MINUTES]);
+      await settle();
+
+      expect(app.sound.nagPlays).toBe(1);
+      expect(app.sound.plays).toBe(1);
+    });
+
+    test('a re-fire after a snooze shown in the tab plays the reminder sound again', async () => {
+      const app = await open();
+      await notifyingTab(app);
+      const fired = await fireFirst(app);
+      await app.reminders.snooze(fired.id);
+
+      await tickAt(app, minutesAfter(firstDue, 10));
+      await settle();
+
+      expect(app.sound.plays).toBe(2);
+    });
+  });
+
+  describe('resolved elsewhere closes the browser notification (AC 6, SPEC §5, §7)', () => {
+    test.each(leavingPending)(
+      '%s: every connected tab gets closeNotification once',
+      async (_path, leave) => {
+        const app = await open();
+        const notifying = await notifyingTab(app);
+        const without = await plainTab(app);
+        const fired = await fireFirst(app);
+        await notifying.eventsSoFar();
+        await without.eventsSoFar();
+        app.clock.set(minutesAfter(firstDue, 2));
+
+        await leave(app, fired.id);
+        await settle();
+
+        expect(await closedIn(notifying)).toEqual([{ reminderId: fired.id }]);
+        expect(await closedIn(without)).toEqual([{ reminderId: fired.id }]);
+      },
+    );
+
+    test('missed after the last nag: every connected tab gets closeNotification and no showNotification', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+      const fired = await fireFirst(app);
+      await tickMinutes(app, [5, 10, 15]);
+      await settle();
+      await stream.eventsSoFar();
+
+      await tickMinutes(app, [20]);
+      await settle();
+
+      const events = await stream.eventsSoFar();
+      expect(closedNotifications(events)).toEqual([{ reminderId: fired.id }]);
+      expect(shownNotifications(events)).toEqual([]);
+    });
+
+    test('missed after a long sleep (FR-5): every connected tab gets closeNotification', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+      const fired = await fireFirst(app);
+      await stream.eventsSoFar();
+      app.clock.advance(90 * MINUTE);
+
+      await app.reminders.wake(90 * MINUTE);
+      await settle();
+
+      expect(await closedIn(stream)).toEqual([{ reminderId: fired.id }]);
+    });
+
+    test('a pause: every connected tab gets closeNotification for the open reminder', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+      const fired = await fireFirst(app);
+      await stream.eventsSoFar();
+
+      await pauseFor(app, 30);
+      await settle();
+
+      expect(await closedIn(stream)).toEqual([{ reminderId: fired.id }]);
+    });
+
+    test('a reminder shown on the desktop sends closeNotification to every connected tab when done', async () => {
+      const app = await open();
+      const fired = await fireFirst(app);
+      const stream = await notifyingTab(app);
+
+      await app.reminders.done(fired.id);
+      await settle();
+
+      expect(await closedIn(stream)).toEqual([{ reminderId: fired.id }]);
+    });
+
+    test('a short sleep sends no closeNotification', async () => {
+      const app = await open();
+      const stream = await notifyingTab(app);
+      await fireFirst(app);
+      await stream.eventsSoFar();
+      app.clock.advance(5 * MINUTE);
+
+      await app.reminders.wake(5 * MINUTE);
+      await settle();
+
+      expect(await closedIn(stream)).toEqual([]);
+    });
+
+    test('resolving a missed reminder sends no closeNotification (FR-28, A4)', async () => {
+      const earlier = reminder({
+        scheduledFor: '2026-11-19T07:00:00.000Z',
+        fireTime: '2026-11-19T07:00:00.000Z',
+        status: 'missed',
+        missedAt: '2026-11-19T07:20:00.000Z',
+      });
+      const app = await open({
+        data: dataFile({ exercises: [pushUps, pullUps], reminders: [earlier] }),
+      });
+      const stream = await notifyingTab(app);
+      await fireFirst(app);
+      await stream.eventsSoFar();
+
+      await app.reminders.skip(earlier.id);
+      await settle();
+
+      expect(await closedIn(stream)).toEqual([]);
+    });
   });
 });
