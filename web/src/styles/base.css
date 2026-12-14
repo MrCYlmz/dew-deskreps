@@ -29,20 +29,22 @@ body {
   color: var(--color-text-muted);
 }
 
-/* PageLayout (template) */
-.page-layout {
-  max-width: var(--page-max-width);
-  margin: 0 auto;
-  padding: var(--space-6) var(--space-4) var(--space-8);
+/* PageLayout (template): the header's surface spans the window; its inner
+   box and main hold the page width and padding. */
+.page-layout__header {
+  border-bottom: var(--border-width) solid var(--color-border);
+  background: var(--color-surface);
 }
 
-.page-layout__header {
+.page-layout__header-inner {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: var(--space-1) var(--space-4);
-  margin-bottom: var(--space-6);
+  max-width: var(--page-max-width);
+  margin: 0 auto;
+  padding: var(--space-3) var(--space-4);
 }
 
 /* Title and navigation on one row, the summary below. */
@@ -66,6 +68,58 @@ body {
   display: flex;
   flex-direction: column;
   gap: var(--space-6);
+  max-width: var(--page-max-width);
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-4) var(--space-8);
+}
+
+/* GH-56 desktop breakpoint */
+@media (min-width: 64rem) {
+  .page-layout__header-inner {
+    flex-wrap: nowrap;
+    align-items: center;
+    max-width: var(--page-max-width-wide);
+    padding: var(--space-3) var(--space-8);
+  }
+
+  /* The views right after the title, the summary at the right end. */
+  .page-layout__bar {
+    flex-basis: auto;
+    justify-content: flex-start;
+    gap: var(--space-1) var(--space-6);
+  }
+
+  .page-layout__header-inner > .session-summary {
+    margin-left: auto;
+  }
+
+  .page-layout__main {
+    max-width: var(--page-max-width-wide);
+    padding: var(--space-6) var(--space-8) var(--space-8);
+  }
+}
+
+/* PageColumns (template) */
+.page-columns {
+  display: grid;
+  gap: var(--space-6);
+}
+
+.page-columns__primary,
+.page-columns__secondary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+/* GH-56 desktop breakpoint */
+@media (min-width: 64rem) {
+  .page-columns {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    column-gap: var(--space-8);
+    align-items: start;
+  }
 }
 
 /* TodayLayout (template): while paused without a card, the place is empty

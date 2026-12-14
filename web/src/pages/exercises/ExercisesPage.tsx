@@ -3,6 +3,7 @@ import { Alert } from '../../components/atoms/Alert';
 import { Announcer } from '../../components/atoms/Announcer';
 import { ActiveExercises } from '../../components/organisms/ActiveExercises';
 import { ArchivedExercises } from '../../components/organisms/ArchivedExercises';
+import { PageColumns } from '../../components/templates/PageColumns';
 import { PageLayout } from '../../components/templates/PageLayout';
 import { tabSignalOf } from '../../logic/tabSignal';
 import { useTabSignal } from '../useTabSignal';
@@ -43,21 +44,25 @@ export function ExercisesPage({ viewModel, nav }: ExercisesPageProps) {
               then reload the page.
             </Alert>
           )}
-          <ActiveExercises
-            exercises={viewModel.active}
-            panel={viewModel.panel}
-            formBusy={viewModel.formBusy}
-            formFailure={viewModel.formFailure}
-            rowStatus={viewModel.rowStatus}
-            focus={viewModel.focus}
-            onOpen={viewModel.onOpen}
-            onClose={viewModel.onClose}
-            onAdd={viewModel.onAdd}
-            onSave={viewModel.onSave}
-            onToggleDisabled={viewModel.onToggleDisabled}
-            onRemove={viewModel.onRemove}
+          <PageColumns
+            primary={
+              <ActiveExercises
+                exercises={viewModel.active}
+                panel={viewModel.panel}
+                formBusy={viewModel.formBusy}
+                formFailure={viewModel.formFailure}
+                rowStatus={viewModel.rowStatus}
+                focus={viewModel.focus}
+                onOpen={viewModel.onOpen}
+                onClose={viewModel.onClose}
+                onAdd={viewModel.onAdd}
+                onSave={viewModel.onSave}
+                onToggleDisabled={viewModel.onToggleDisabled}
+                onRemove={viewModel.onRemove}
+              />
+            }
+            secondary={<ArchivedExercises exercises={viewModel.archived} />}
           />
-          <ArchivedExercises exercises={viewModel.archived} />
           <Announcer message={viewModel.announcement} />
         </>
       )}

@@ -49,6 +49,8 @@
   --visually-hidden-size: 1px;
 
   --page-max-width: 40rem;
+  /* GH-56: the page from the desktop breakpoint (64rem) up. */
+  --page-max-width-wide: 80rem;
   /* Two pause forms fit side by side from a 600 px page width. */
   --pause-form-min-width: 17rem;
   --missed-text-min-width: 12rem;
