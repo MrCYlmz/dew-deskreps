@@ -12,3 +12,9 @@ describe('Design tokens (GH-7 AC 10, UI draft §1)', () => {
     expect(tokens).toMatch(/--entry-text-min-width:\s*12rem;/);
   });
 });
+
+describe('Design tokens (GH-11 AC 5, UI draft §1)', () => {
+  it('declares the 30-day chart’s height as the one new token', () => {
+    expect(tokens).toMatch(/--stats-chart-height:\s*4rem;/);
+  });
+});
