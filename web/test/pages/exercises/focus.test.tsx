@@ -78,6 +78,7 @@ describe('Tab order on the Exercises view (UI draft §4)', () => {
     const expected = [
       link('Today'),
       link('Exercises'),
+      link('Stats'),
       button('Add exercise'),
       button('Edit, Push-ups'),
       button('Disable, Push-ups'),

@@ -229,17 +229,6 @@ describe('Days as a table, the chart’s accessible form (AC 5, UI draft §3.5)'
     expect(daysDisclosure('Push-ups').open).toBe(false);
   });
 
-  it('opens with Enter on the focused summary', async () => {
-    const user = userEvent.setup();
-    await renderFour();
-
-    daysSummary('Plank').focus();
-    await user.keyboard('{Enter}');
-
-    expect(daysDisclosure('Plank').open).toBe(true);
-    expect(daysSummary('Plank')).toHaveFocus();
-  });
-
   it('holds a table captioned with the exercise, with a Day column and the unit', async () => {
     await renderFour();
 

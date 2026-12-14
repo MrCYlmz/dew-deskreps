@@ -103,7 +103,8 @@ describe('Stats view loading (AC 5, UI draft §3.2)', () => {
         exercises: loggedFour,
         stats: fourExercisesStats,
       });
-      daemon.api[read].mockReturnValue(new Promise(() => undefined));
+      // Never answers; `never` fits the return type of either read.
+      daemon.api[read].mockReturnValue(new Promise<never>(() => undefined));
 
       startAt('#/stats');
       render(<App api={daemon.api} />);

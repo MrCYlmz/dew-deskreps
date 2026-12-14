@@ -47,11 +47,12 @@ describe('Today view by keyboard (AC 20)', () => {
     const user = userEvent.setup();
     await renderToday(pendingWithMissed());
 
-    // GH-6: the views navigation comes first on every view (UI draft §2);
-    // GH-23 adds Log other… and the log place (GH-23 UI draft §5).
+    // GH-6: the views navigation comes first on every view (UI draft §2),
+    // with Stats third since GH-11; GH-23 adds Log other… and the log place (GH-23 UI draft §5).
     const expected = [
       screen.getByRole('link', { name: 'Today' }),
       screen.getByRole('link', { name: 'Exercises' }),
+      screen.getByRole('link', { name: 'Stats' }),
       button('Done'),
       button('Snooze 10 min'),
       button('Skip'),
@@ -85,9 +86,10 @@ describe('Today view by keyboard (AC 20)', () => {
       }),
     );
 
-    // After the two navigation links (GH-6 UI draft §2) and the log place's
-    // Log, which sits above the pause control also while paused (GH-23 UI
-    // draft §3.1).
+    // After the three navigation links (GH-6 UI draft §2, GH-11 UI draft
+    // §3.1) and the log place's Log, which sits above the pause control also
+    // while paused (GH-23 UI draft §3.1).
+    await user.tab();
     await user.tab();
     await user.tab();
     await user.tab();
