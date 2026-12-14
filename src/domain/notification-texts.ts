@@ -8,7 +8,7 @@ const WITHOUT_SUGGESTION = 'No exercise to suggest.\nClick to log one.';
 
 export interface ReminderTexts {
   title: string;
-  // Plain text; the desktop notifier escapes it as markup (SR-9).
+  // Plain text (A61).
   body: string;
 }
 
