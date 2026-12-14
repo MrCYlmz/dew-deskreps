@@ -1,6 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useRef } from 'preact/hooks';
 import { useFocusOnChange } from '../useFocusOnChange';
+import { PageColumns } from './PageColumns';
 
 interface TodayLayoutProps {
   alerts: ComponentChildren;
@@ -46,13 +47,23 @@ export function TodayLayout({
     <>
       {alerts}
       {warnings}
-      <div ref={cardPlaceRef} class="today-layout__card-place">
-        {cardPlace}
-      </div>
-      {log}
-      <div ref={pauseRef}>{pause}</div>
-      {missed}
-      {entries}
+      <PageColumns
+        primary={
+          <>
+            <div ref={cardPlaceRef} class="today-layout__card-place">
+              {cardPlace}
+            </div>
+            {log}
+            <div ref={pauseRef}>{pause}</div>
+          </>
+        }
+        secondary={
+          <>
+            {missed}
+            {entries}
+          </>
+        }
+      />
       {announcer}
     </>
   );

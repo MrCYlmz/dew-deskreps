@@ -12,3 +12,13 @@ describe('Design tokens (GH-7 AC 10, UI draft §1)', () => {
     expect(tokens).toMatch(/--entry-text-min-width:\s*12rem;/);
   });
 });
+
+describe('Page widths (GH-56 AC 1, 4, UI draft §1)', () => {
+  it('declares the wide page from the desktop breakpoint as 80rem', () => {
+    expect(tokens).toMatch(/--page-max-width-wide:\s*80rem;/);
+  });
+
+  it('keeps the page below the breakpoint at 40rem', () => {
+    expect(tokens).toMatch(/--page-max-width:\s*40rem;/);
+  });
+});
