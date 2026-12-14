@@ -9,6 +9,7 @@ const MAX_PAGE_LIMIT = 500;
 const DEFAULT_PAGE_LIMIT = 100;
 const MAX_PAGE_OFFSET = 50_000;
 const DEFAULT_PAGE_OFFSET = 0;
+const STATS_DAYS = 30;
 
 const EARLIEST_TIMESTAMP = Date.parse('2000-01-01T00:00:00Z');
 
@@ -485,6 +486,49 @@ export type PauseResponse = z.infer<typeof PauseResponseSchema>;
 
 export const ResumeRequestSchema = z.strictObject({});
 export type ResumeRequest = z.infer<typeof ResumeRequestSchema>;
+
+// GET /api/stats
+// Takes no query parameters. Every amount is a whole number in the
+// exercise's unit. `totals` holds every exercise with an entry ever, archived
+// and disabled ones included, in no set order; names, units and the archived
+// mark come from GET /api/exercises. `daily` runs over the last 30 local
+// dates, oldest first: `from` is the first, `to` is today, and each day holds
+// one amount, 0 included, for every exercise in `totals`, in its order
+// (FR-23, §3.4).
+
+export const StatsQuerySchema = z.strictObject({});
+export type StatsQuery = z.infer<typeof StatsQuerySchema>;
+
+export const ExerciseTotalsSchema = z.strictObject({
+  exerciseId: z.uuid(),
+  today: z.int().min(0),
+  week: z.int().min(0),
+  month: z.int().min(0),
+  allTime: z.int().min(0),
+});
+export type ExerciseTotals = z.infer<typeof ExerciseTotalsSchema>;
+
+export const DayTotalSchema = z.strictObject({
+  exerciseId: z.uuid(),
+  amount: z.int().min(0),
+});
+export type DayTotal = z.infer<typeof DayTotalSchema>;
+
+export const StatsDaySchema = z.strictObject({
+  date: z.iso.date(),
+  totals: z.array(DayTotalSchema),
+});
+export type StatsDay = z.infer<typeof StatsDaySchema>;
+
+export const StatsResponseSchema = z.strictObject({
+  totals: z.array(ExerciseTotalsSchema),
+  daily: z.strictObject({
+    from: z.iso.date(),
+    to: z.iso.date(),
+    days: z.array(StatsDaySchema).length(STATS_DAYS),
+  }),
+});
+export type StatsResponse = z.infer<typeof StatsResponseSchema>;
 
 // GET /api/events: the data of each Server-Sent Event, by event name (SR-6).
 
