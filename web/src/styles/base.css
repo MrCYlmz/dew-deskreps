@@ -714,3 +714,125 @@ body {
   flex-direction: column;
   gap: var(--space-3);
 }
+
+/* StatsLayout (template) */
+.stats-layout {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+/* StatsTotals (organism), DayTable (molecule) */
+.data-table__scroll {
+  overflow-x: auto;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.data-table--small {
+  font-size: var(--font-size-small);
+}
+
+.data-table th,
+.data-table td {
+  padding: var(--space-2) var(--space-2) var(--space-2) 0;
+  border-bottom: var(--border-width) solid var(--color-border);
+  text-align: left;
+  vertical-align: baseline;
+}
+
+.data-table th:last-child,
+.data-table td:last-child {
+  padding-right: 0;
+}
+
+.data-table thead th {
+  border-bottom-color: var(--color-border-strong);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+  font-weight: var(--font-weight-semibold);
+}
+
+.data-table tbody th {
+  font-weight: var(--font-weight-regular);
+}
+
+.data-table .data-table__number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.data-table td.data-table__number {
+  white-space: nowrap;
+}
+
+.data-table .data-table__name {
+  overflow-wrap: anywhere;
+}
+
+.data-table__unit {
+  display: block;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+}
+
+/* DailyCharts and ExerciseDays (organisms) */
+.daily-charts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.exercise-days__heading {
+  margin: 0 0 var(--space-1);
+  font-size: var(--font-size-body);
+  font-weight: var(--font-weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.exercise-days__line {
+  margin: 0 0 var(--space-2);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+}
+
+/* BarChart (atom): bars in grey, never teal (UI draft §1). */
+.bar-chart__plot {
+  display: block;
+  width: 100%;
+  height: var(--stats-chart-height);
+  border-bottom: var(--border-width) solid var(--color-border-strong);
+  color: var(--color-border-strong);
+}
+
+.bar-chart__axis {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-top: var(--space-1);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-small);
+}
+
+/* DayTable (molecule) */
+.day-table {
+  margin-top: var(--space-2);
+}
+
+.day-table__summary {
+  display: list-item;
+  width: fit-content;
+  min-height: var(--control-height);
+  line-height: var(--control-height);
+  color: var(--color-text);
+  font-size: var(--font-size-small);
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+}
+
+.day-table__summary:hover {
+  text-decoration: underline;
+}

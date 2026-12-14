@@ -6,6 +6,8 @@ import { ViewNav, type View } from './components/organisms/ViewNav';
 import { useFocusOnChange } from './components/useFocusOnChange';
 import { ExercisesPage } from './pages/exercises/ExercisesPage';
 import { useExercises } from './pages/exercises/useExercises';
+import { StatsPage } from './pages/stats/StatsPage';
+import { useStats } from './pages/stats/useStats';
 import { TodayPage } from './pages/today/TodayPage';
 import { useToday, type LogFormRequest } from './pages/today/useToday';
 
@@ -13,10 +15,12 @@ interface AppProps {
   api: ApiClient;
 }
 
-// `#/exercises` shows Exercises; no hash, `#/` and any unknown hash show
-// Today (UI draft §2).
+// `#/exercises` shows Exercises and `#/stats` Stats; no hash, `#/` and any
+// unknown hash show Today (UI draft §2, GH-11 UI draft §3.1).
 function viewOf(hash: string): View {
-  return hash === '#/exercises' ? 'exercises' : 'today';
+  if (hash === '#/exercises') return 'exercises';
+  if (hash === '#/stats') return 'stats';
+  return 'today';
 }
 
 export function App({ api }: AppProps) {
@@ -67,6 +71,8 @@ export function App({ api }: AppProps) {
     <div ref={appRef}>
       {view === 'exercises' ? (
         <ExercisesView api={shared.api} nav={nav} />
+      ) : view === 'stats' ? (
+        <StatsView api={shared.api} nav={nav} />
       ) : (
         <TodayView
           api={shared.api}
@@ -109,4 +115,8 @@ function TodayView({
 
 function ExercisesView({ api, nav }: ViewProps) {
   return <ExercisesPage viewModel={useExercises(api)} nav={nav} />;
+}
+
+function StatsView({ api, nav }: ViewProps) {
+  return <StatsPage viewModel={useStats(api)} nav={nav} />;
 }

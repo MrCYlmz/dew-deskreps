@@ -1,10 +1,10 @@
-export type View = 'today' | 'exercises';
+export type View = 'today' | 'exercises' | 'stats';
 
 interface ViewNavProps {
   current: View;
 }
 
-// The two fixed targets are written here, never taken from data (SR-23).
+// The fixed targets are written here, never taken from data (SR-23).
 export function ViewNav({ current }: ViewNavProps) {
   return (
     <nav aria-label="Views">
@@ -25,6 +25,15 @@ export function ViewNav({ current }: ViewNavProps) {
             aria-current={current === 'exercises' ? 'page' : undefined}
           >
             Exercises
+          </a>
+        </li>
+        <li>
+          <a
+            class="view-nav__link"
+            href="#/stats"
+            aria-current={current === 'stats' ? 'page' : undefined}
+          >
+            Stats
           </a>
         </li>
       </ul>
