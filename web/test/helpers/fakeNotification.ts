@@ -150,7 +150,31 @@ export function installNotifications(
   };
 }
 
+let removedPermissions: {
+  owner: object;
+  descriptor: PropertyDescriptor;
+} | null = null;
+
+// A browser with the Notification API but without the Permissions API: the
+// tab then follows only its own requests.
+export function removePermissionsApi(): void {
+  let owner: object | null = navigator;
+  while (owner && !Object.hasOwn(owner, 'permissions')) {
+    owner = Reflect.getPrototypeOf(owner);
+  }
+  const descriptor =
+    owner && Reflect.getOwnPropertyDescriptor(owner, 'permissions');
+  if (!owner || !descriptor) throw new Error('navigator has no permissions');
+  Reflect.deleteProperty(owner, 'permissions');
+  removedPermissions = { owner, descriptor };
+}
+
 export function uninstallNotifications(): void {
+  if (removedPermissions) {
+    const { owner, descriptor } = removedPermissions;
+    Reflect.defineProperty(owner, 'permissions', descriptor);
+    removedPermissions = null;
+  }
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 }

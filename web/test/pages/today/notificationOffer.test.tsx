@@ -18,6 +18,7 @@ import {
 import {
   FakeNotification,
   installNotifications,
+  removePermissionsApi,
   uninstallNotifications,
 } from '../../helpers/fakeNotification';
 import { isBefore, pageColumns } from '../../helpers/pageColumns';
@@ -337,6 +338,23 @@ describe('Asking the browser (AC 1, UI draft §3.2, §3.4)', () => {
   });
 });
 
+describe('A browser without the Permissions API (UI draft §3.2)', () => {
+  it('shows the offer and follows the answer to its own request', async () => {
+    const user = userEvent.setup();
+    const browser = installNotifications('default');
+    removePermissionsApi();
+    await renderToday(fakeDaemon());
+
+    await user.click(await screen.findByRole('button', { name: turnOn }));
+    await browser.answerPrompt('granted', { changeEvent: false });
+
+    await waitFor(() => {
+      expect(queryOffer()).not.toBeInTheDocument();
+    });
+    expect(announcer()).toHaveTextContent(grantedAnnouncement);
+  });
+});
+
 describe('Focus after the answer (UI draft §3.4)', () => {
   it.each(['granted', 'denied'] as const)(
     'moves focus from the button to the Missed today heading when the answer is %s',
@@ -408,6 +426,23 @@ describe('The offer follows the permission from elsewhere (UI draft §3.2)', () 
 
     await screen.findByRole('region', { name: offerHeading });
     expect(minutesField()).toHaveFocus();
+  });
+
+  it('leaves focus in place when the offer comes back after an earlier answer', async () => {
+    const user = userEvent.setup();
+    const browser = installNotifications('default');
+    await renderToday(fakeDaemon());
+    await user.click(await screen.findByRole('button', { name: turnOn }));
+    await browser.answerPrompt('granted');
+    await waitFor(() => {
+      expect(missedHeading()).toHaveFocus();
+    });
+    await user.click(document.body);
+
+    await browser.changePermission('default');
+
+    await screen.findByRole('region', { name: offerHeading });
+    expect(document.body).toHaveFocus();
   });
 
   it('moves focus to the Missed today heading when the offer goes from elsewhere with focus on its button', async () => {

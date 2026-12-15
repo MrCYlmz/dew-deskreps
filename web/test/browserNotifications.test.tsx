@@ -191,6 +191,38 @@ describe('The tab tells the daemon whether it can show notifications (AC 2, A60)
     });
   });
 
+  it('refetches what Today shows only once the new stream is connected, which its first state shows', async () => {
+    const browser = installNotifications('default');
+    const daemon = fakeDaemon();
+    await renderToday(daemon);
+    const refetches = [
+      daemon.api.getMissedReminders,
+      daemon.api.getEntries,
+      daemon.api.getExercises,
+      daemon.api.getConfig,
+    ];
+    const callsBefore = refetches.map((fetch) => fetch.mock.calls.length);
+
+    await browser.changePermission('granted');
+    await waitFor(() => {
+      expect(daemon.openStreams()).toEqual([{ notifications: true }]);
+    });
+
+    // Refetched before the new stream is connected, a change in between
+    // would be missed (`changed` events reach only a connected stream).
+    expect(refetches.map((fetch) => fetch.mock.calls.length)).toEqual(
+      callsBefore,
+    );
+
+    await daemon.sendState(daemon.state);
+
+    await waitFor(() => {
+      expect(refetches.map((fetch) => fetch.mock.calls.length)).toEqual(
+        callsBefore.map((calls) => calls + 1),
+      );
+    });
+  });
+
   it('keeps the view live on the new stream, without a stopped warning', async () => {
     const browser = installNotifications('default');
     const daemon = fakeDaemon();
