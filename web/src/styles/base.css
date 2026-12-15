@@ -769,13 +769,6 @@ body {
   gap: var(--space-3);
 }
 
-/* StatsLayout (template) */
-.stats-layout {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-6);
-}
-
 /* StatsTotals (organism), DayTable (molecule) */
 .data-table__scroll {
   overflow-x: auto;
@@ -834,17 +827,13 @@ body {
 }
 
 /* DailyCharts and ExerciseDays (organisms) */
-.daily-charts {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-6);
+/* The headings' top margin keeps the charts apart. */
+.daily-charts .section__subheading {
+  overflow-wrap: anywhere;
 }
 
-.exercise-days__heading {
-  margin: 0 0 var(--space-1);
-  font-size: var(--font-size-body);
-  font-weight: var(--font-weight-semibold);
-  overflow-wrap: anywhere;
+.daily-charts > :first-child .section__subheading {
+  margin-top: 0;
 }
 
 .exercise-days__line {

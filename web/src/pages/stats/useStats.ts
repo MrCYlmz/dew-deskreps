@@ -52,22 +52,27 @@ export function useStats(api: ApiClient): StatsViewModel {
   const latestLoad = useRef(0);
   const latestState = useRef(0);
   const shownTo = useRef<string | null>(null);
-  // The local date a new-day refetch was last asked for, so the states that
-  // follow on that date ask no more while its answer is out.
-  const askedForDate = useRef<string | null>(null);
+  // The local date the refetch still out was asked on; null while none is
+  // out. A state on that date asks no more, and after a failed refetch the
+  // next state asks again.
+  const loadOutFor = useRef<string | null>(null);
 
   function load(): void {
     const request = ++latestLoad.current;
     const isLatest = () => mounted.current && request === latestLoad.current;
+    loadOutFor.current = localDate(new Date());
     Promise.all([api.getStats(), api.getExercises()]).then(
       ([stats, { exercises }]) => {
         if (!isLatest()) return;
+        loadOutFor.current = null;
         shownTo.current = stats.daily.to;
         setShown({ stats, exercises });
         setLoadFailed(false);
       },
       () => {
-        if (isLatest()) setLoadFailed(true);
+        if (!isLatest()) return;
+        loadOutFor.current = null;
+        setLoadFailed(true);
       },
     );
   }
@@ -78,9 +83,8 @@ export function useStats(api: ApiClient): StatsViewModel {
     if (
       shownTo.current !== null &&
       isNewLocalDate(now, shownTo.current) &&
-      askedForDate.current !== localDate(now)
+      loadOutFor.current !== localDate(now)
     ) {
-      askedForDate.current = localDate(now);
       load();
     }
   }

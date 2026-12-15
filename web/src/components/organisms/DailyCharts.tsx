@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from 'preact/hooks';
+import { useEffect, useId, useLayoutEffect, useRef } from 'preact/hooks';
 import {
   shortDateLabel,
   summaryNeighbourOf,
@@ -53,6 +53,24 @@ export function DailyCharts({ exercises, from, to }: DailyChartsProps) {
 
   useEffect(() => {
     shownWithSummary.current = withSummary;
+  });
+
+  // A rename can reorder the charts, and Chrome and Firefox drop focus to
+  // the body when Preact moves the node that has it; it is still connected,
+  // so the rule above does not see it. The element focused before this
+  // render's commit takes focus back (UI draft §3.6).
+  const focusedBeforeCommit = useRef<HTMLElement | null>(null);
+  const active = document.activeElement;
+  focusedBeforeCommit.current =
+    active instanceof HTMLElement &&
+    (sectionRef.current?.contains(active) ?? false)
+      ? active
+      : null;
+  useLayoutEffect(() => {
+    const focused = focusedBeforeCommit.current;
+    if (focused?.isConnected && document.activeElement !== focused) {
+      focused.focus();
+    }
   });
 
   return (

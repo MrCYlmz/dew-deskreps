@@ -26,7 +26,7 @@ export function ExerciseDays({ exercise, from, to }: ExerciseDaysProps) {
   const { highestDay, days } = exercise;
   return (
     <section class="exercise-days" aria-labelledby={headingId}>
-      <h3 id={headingId} class="exercise-days__heading">
+      <h3 id={headingId} class="section__subheading">
         {exercise.name}
         {exercise.archived && <Tag>Archived</Tag>}
       </h3>
