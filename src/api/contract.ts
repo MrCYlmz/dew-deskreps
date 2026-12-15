@@ -486,7 +486,17 @@ export type PauseResponse = z.infer<typeof PauseResponseSchema>;
 export const ResumeRequestSchema = z.strictObject({});
 export type ResumeRequest = z.infer<typeof ResumeRequestSchema>;
 
-// GET /api/events: the data of each Server-Sent Event, by event name (SR-6).
+// GET /api/events
+// A tab whose browser notification permission is granted connects with
+// `?notifications=on`; without it, the tab cannot show notifications. When the
+// permission changes, the tab closes its stream and connects again (FR-7).
+
+export const EventsQuerySchema = z.strictObject({
+  notifications: z.literal('on').optional(),
+});
+export type EventsQuery = z.infer<typeof EventsQuerySchema>;
+
+// The data of each Server-Sent Event, by event name (SR-6).
 
 // `state`: the GET /api/state body.
 export const StateEventSchema = StateResponseSchema;
@@ -505,14 +515,44 @@ export const OpenLogFormEventSchema = z.strictObject({
 });
 export type OpenLogFormEvent = z.infer<typeof OpenLogFormEventSchema>;
 
+// `showNotification`: a reminder fired or nags (FR-7, FR-12). Sent instead
+// of the desktop notification to every tab that connected with
+// `?notifications=on`. The tab shows `title` and `body` as plain text, tagged
+// with `reminderId`, so a newer one replaces the older one. `body` is built by
+// the daemon with the desktop texts and may hold one line break.
+export const ShowNotificationEventSchema = z.strictObject({
+  reminderId: z.uuid(),
+  title: z.string().min(1).max(100),
+  body: z.string().min(1).max(300),
+});
+export type ShowNotificationEvent = z.infer<typeof ShowNotificationEventSchema>;
+
+// `closeNotification`: the reminder is no longer pending (resolved, snoozed,
+// deferred or missed) or the daemon paused or is stopping. Sent to every
+// connected tab; a tab that shows no notification for it ignores it (§5).
+export const CloseNotificationEventSchema = z.strictObject({
+  reminderId: z.uuid(),
+});
+export type CloseNotificationEvent = z.infer<
+  typeof CloseNotificationEventSchema
+>;
+
 // The name each event is sent under in its `event:` field.
-export const EventNameSchema = z.enum(['state', 'changed', 'openLogForm']);
+export const EventNameSchema = z.enum([
+  'state',
+  'changed',
+  'openLogForm',
+  'showNotification',
+  'closeNotification',
+]);
 export type EventName = z.infer<typeof EventNameSchema>;
 
 export const EventDataSchemas = {
   state: StateEventSchema,
   changed: ChangedEventSchema,
   openLogForm: OpenLogFormEventSchema,
+  showNotification: ShowNotificationEventSchema,
+  closeNotification: CloseNotificationEventSchema,
 } satisfies Record<EventName, z.ZodType>;
 export type EventData = {
   [Name in EventName]: z.infer<(typeof EventDataSchemas)[Name]>;

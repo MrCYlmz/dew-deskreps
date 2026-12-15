@@ -48,6 +48,7 @@ export const MAX_PAUSE_MINUTES = 1440;
 export const LOG_ROTATE_BYTES = 1024 * 1024;
 export const LOG_FILES = 3;
 export const STOP_WRITE_WAIT_MS = 5_000;
+export const STREAM_END_WAIT_MS = 1_000;
 
 function boundedInteger(min: number, max: number) {
   const range = `must be between ${String(min)} and ${String(max)}`;

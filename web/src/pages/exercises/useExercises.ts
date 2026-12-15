@@ -210,6 +210,9 @@ export function useExercises(api: ApiClient): ExercisesViewModel {
       onReconnected: loadExercises,
       // The app opens the log form on Today (UI draft GH-23 Q15).
       onOpenLogForm: () => undefined,
+      // The app shows and closes browser notifications on every view.
+      onShowNotification: () => undefined,
+      onCloseNotification: () => undefined,
     });
     loadExercises();
     loadState();

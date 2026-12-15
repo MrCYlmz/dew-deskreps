@@ -123,8 +123,10 @@ body {
 }
 
 /* TodayLayout (template): while paused without a card, the place is empty
-   and must not add a gap. */
-.today-layout__card-place:empty {
+   and must not add a gap; so is the notification offer's place once the
+   permission is decided. */
+.today-layout__card-place:empty,
+.today-layout__notifications:empty {
   display: none;
 }
 
@@ -346,6 +348,12 @@ body {
 
 .confirmation__text {
   margin: 0;
+}
+
+/* NotificationOffer (organism): an h2 in the confirmation question's look */
+.notification-offer__heading {
+  font-size: var(--font-size-body);
+  line-height: inherit;
 }
 
 /* ChoiceForm (molecule) */

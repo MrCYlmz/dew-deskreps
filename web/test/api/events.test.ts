@@ -10,6 +10,8 @@ function handlers() {
     onClosed: vi.fn<EventHandlers['onClosed']>(),
     onReconnected: vi.fn<EventHandlers['onReconnected']>(),
     onOpenLogForm: vi.fn<EventHandlers['onOpenLogForm']>(),
+    onShowNotification: vi.fn<EventHandlers['onShowNotification']>(),
+    onCloseNotification: vi.fn<EventHandlers['onCloseNotification']>(),
   };
 }
 
@@ -36,6 +38,18 @@ describe('createApiClient().subscribe', () => {
     createApiClient().subscribe(handlers());
 
     expect(theStream().url).toBe('/api/events');
+  });
+
+  it('opens the stream without notifications=on for a tab that cannot show notifications (GH-55 AC 2)', () => {
+    createApiClient().subscribe(handlers(), { notifications: false });
+
+    expect(theStream().url).toBe('/api/events');
+  });
+
+  it('opens the stream with notifications=on for a tab that can show notifications (GH-55 AC 2)', () => {
+    createApiClient().subscribe(handlers(), { notifications: true });
+
+    expect(theStream().url).toBe('/api/events?notifications=on');
   });
 
   it('hands a state event to onState, parsed with its schema', () => {
@@ -126,6 +140,105 @@ describe('createApiClient().subscribe', () => {
 
     expect(subscriber.onOpenLogForm).toHaveBeenCalledOnce();
     expect(subscriber.onOpenLogForm).toHaveBeenCalledWith(OPEN_REMINDER_ID);
+  });
+
+  it('hands a showNotification event to onShowNotification with its reminder id, title and body (GH-55 AC 4)', () => {
+    const subscriber = handlers();
+    createApiClient().subscribe(subscriber, { notifications: true });
+    const stream = theStream();
+    stream.open();
+    const notification = {
+      reminderId: OPEN_REMINDER_ID,
+      title: 'Time to move',
+      body: 'Push-ups: 15 reps?\nClick to log something else.',
+    };
+
+    stream.emitJson('showNotification', notification);
+
+    expect(subscriber.onShowNotification).toHaveBeenCalledOnce();
+    expect(subscriber.onShowNotification).toHaveBeenCalledWith(notification);
+    expect(subscriber.onOpenLogForm).not.toHaveBeenCalled();
+  });
+
+  it('passes markup in a showNotification body on unchanged, as plain text (A61)', () => {
+    const subscriber = handlers();
+    createApiClient().subscribe(subscriber, { notifications: true });
+    const stream = theStream();
+    stream.open();
+    const notification = {
+      reminderId: OPEN_REMINDER_ID,
+      title: 'Time to move',
+      body: 'Dips & <rings>: 15 reps?\nClick to log something else.',
+    };
+
+    stream.emitJson('showNotification', notification);
+
+    expect(subscriber.onShowNotification).toHaveBeenCalledWith(notification);
+  });
+
+  it('drops a showNotification event that breaks the contract', () => {
+    const subscriber = handlers();
+    createApiClient().subscribe(subscriber, { notifications: true });
+    const stream = theStream();
+    stream.open();
+    const valid = {
+      reminderId: OPEN_REMINDER_ID,
+      title: 'Time to move',
+      body: 'No exercise to suggest.\nClick to log one.',
+    };
+
+    stream.emitJson('showNotification', { ...valid, reminderId: 'not-a-uuid' });
+    stream.emitJson('showNotification', { ...valid, title: undefined });
+    stream.emitJson('showNotification', { ...valid, title: '' });
+    stream.emitJson('showNotification', { ...valid, title: 'x'.repeat(101) });
+    stream.emitJson('showNotification', { ...valid, body: undefined });
+    stream.emitJson('showNotification', { ...valid, body: 'x'.repeat(301) });
+    stream.emitJson('showNotification', { ...valid, body: 42 });
+    stream.emitJson('showNotification', {
+      ...valid,
+      icon: 'https://example.com/icon.png',
+    });
+    stream.emit('showNotification', 'Time to move');
+    stream.emitJson('showNotification', valid);
+
+    expect(subscriber.onShowNotification).toHaveBeenCalledOnce();
+    expect(subscriber.onShowNotification).toHaveBeenCalledWith(valid);
+  });
+
+  it('hands a closeNotification event to onCloseNotification with its reminder id (GH-55 AC 6)', () => {
+    const subscriber = handlers();
+    createApiClient().subscribe(subscriber);
+    const stream = theStream();
+    stream.open();
+
+    stream.emitJson('closeNotification', { reminderId: OPEN_REMINDER_ID });
+
+    expect(subscriber.onCloseNotification).toHaveBeenCalledOnce();
+    expect(subscriber.onCloseNotification).toHaveBeenCalledWith(
+      OPEN_REMINDER_ID,
+    );
+    expect(subscriber.onShowNotification).not.toHaveBeenCalled();
+  });
+
+  it('drops a closeNotification event that breaks the contract', () => {
+    const subscriber = handlers();
+    createApiClient().subscribe(subscriber);
+    const stream = theStream();
+    stream.open();
+
+    stream.emitJson('closeNotification', { reminderId: 'not-a-uuid' });
+    stream.emitJson('closeNotification', {});
+    stream.emitJson('closeNotification', {
+      reminderId: OPEN_REMINDER_ID,
+      all: true,
+    });
+    stream.emit('closeNotification', OPEN_REMINDER_ID);
+    stream.emitJson('closeNotification', { reminderId: OPEN_REMINDER_ID });
+
+    expect(subscriber.onCloseNotification).toHaveBeenCalledOnce();
+    expect(subscriber.onCloseNotification).toHaveBeenCalledWith(
+      OPEN_REMINDER_ID,
+    );
   });
 
   it('reports the stream as closed when EventSource gives up', () => {

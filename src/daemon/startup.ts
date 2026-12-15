@@ -4,6 +4,7 @@ import { createEventHub, type EventHub } from '../api/sse.js';
 import {
   CHILD_STOP_WAIT_MS,
   STOP_WRITE_WAIT_MS,
+  STREAM_END_WAIT_MS,
   type Config,
 } from '../config.js';
 import { escapeControlCharacters } from '../domain/issues.js';
@@ -280,6 +281,10 @@ async function run(
   const closed = daemon.stop().catch((error: unknown) => {
     logger.warn(`closing the server failed: ${messageOf(error)}`);
   });
+  // SPEC §5: the streams' last events, the stop's closeNotification
+  // included, go out before their connections close; a client that reads
+  // nothing holds the stop no longer than the wait.
+  await within(clock, STREAM_END_WAIT_MS, events.ended());
   daemon.closeConnections();
   // The open notification closes with its notify-send (SPEC §5).
   await endPrograms();

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from 'preact/hooks';
+import { useLayoutEffect, useRef } from 'preact/hooks';
 
 // When `key` changes while focus is inside the container, or was there and its
 // element is gone, focus moves to what `findTarget` names, so keyboard users
@@ -12,7 +12,8 @@ export function useFocusOnChange<Container extends HTMLElement>(
   const lastFocused = useRef<Element | null>(null);
   const shownKey = useRef(key);
 
-  useEffect(() => {
+  // With the first commit, so focus that lands before the first paint counts.
+  useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     const remember = (event: FocusEvent) => {
@@ -47,6 +48,9 @@ export function useFocusOnChange<Container extends HTMLElement>(
       lastFocused.current !== null &&
       !lastFocused.current.isConnected;
     if (focusInside || focusLost) findTarget(container)?.focus();
+    // The element is gone, so it no longer says where focus was; kept, it
+    // would pull focus back on a later change.
+    if (focusLost) lastFocused.current = null;
   });
 
   return containerRef;

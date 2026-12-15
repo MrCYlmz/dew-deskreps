@@ -4,11 +4,15 @@ import { expect } from 'vitest';
 
 import {
   ChangedEventSchema,
+  CloseNotificationEventSchema,
   EventNameSchema,
   OpenLogFormEventSchema,
+  ShowNotificationEventSchema,
   StateEventSchema,
   type ChangedEvent,
+  type CloseNotificationEvent,
   type OpenLogFormEvent,
+  type ShowNotificationEvent,
   type StateEvent,
 } from '../../src/api/contract.js';
 import type { TestApp } from './app.js';
@@ -20,7 +24,9 @@ import type { TestApp } from './app.js';
 export type SentEvent =
   | { name: 'state'; data: StateEvent }
   | { name: 'changed'; data: ChangedEvent }
-  | { name: 'openLogForm'; data: OpenLogFormEvent };
+  | { name: 'openLogForm'; data: OpenLogFormEvent }
+  | { name: 'showNotification'; data: ShowNotificationEvent }
+  | { name: 'closeNotification'; data: CloseNotificationEvent };
 
 export type StreamFrame =
   { type: 'comment'; text: string } | ({ type: 'event' } & SentEvent);
@@ -62,6 +68,18 @@ function parseFrame(text: string): StreamFrame {
       return { type: 'event', name, data: ChangedEventSchema.parse(data) };
     case 'openLogForm':
       return { type: 'event', name, data: OpenLogFormEventSchema.parse(data) };
+    case 'showNotification':
+      return {
+        type: 'event',
+        name,
+        data: ShowNotificationEventSchema.parse(data),
+      };
+    case 'closeNotification':
+      return {
+        type: 'event',
+        name,
+        data: CloseNotificationEventSchema.parse(data),
+      };
   }
 }
 
@@ -169,12 +187,18 @@ export class EventStream {
   }
 }
 
+export interface StreamOptions {
+  // Appended to /api/events as it is, `?` included.
+  query?: string;
+  headers?: Record<string, string>;
+}
+
 // Opens GET /api/events from the UI's own origin, as EventSource does.
 export async function openEventStream(
   app: TestApp,
-  headers: Record<string, string> = {},
+  { query = '', headers = {} }: StreamOptions = {},
 ): Promise<EventStream> {
-  const response = await app.send('/api/events', {
+  const response = await app.send(`/api/events${query}`, {
     headers: {
       accept: 'text/event-stream',
       'sec-fetch-site': 'same-origin',
@@ -184,10 +208,19 @@ export async function openEventStream(
   return new EventStream(app, response);
 }
 
+// GH-55 (A60): the query of a tab whose notification permission is granted.
+export const SHOWS_NOTIFICATIONS = '?notifications=on';
+
 // A connected tab: the stream is open and its first frame, the state on
-// connect (AC 4), is read.
-export async function connectTab(app: TestApp): Promise<EventStream> {
-  const stream = await openEventStream(app);
+// connect (AC 4), is read. With `showsNotifications` it is a tab that can
+// show notifications (GH-55, A60).
+export async function connectTab(
+  app: TestApp,
+  { showsNotifications = false }: { showsNotifications?: boolean } = {},
+): Promise<EventStream> {
+  const stream = await openEventStream(app, {
+    query: showsNotifications ? SHOWS_NOTIFICATIONS : '',
+  });
   expect(stream.response.status).toBe(200);
   const first = await stream.next();
   expect(first.type === 'event' && first.name).toBe('state');
@@ -198,6 +231,22 @@ export async function connectTab(app: TestApp): Promise<EventStream> {
 export function changedKinds(events: readonly SentEvent[]): string[] {
   return events.flatMap((event) =>
     event.name === 'changed' ? [event.data.kind] : [],
+  );
+}
+
+export function shownNotifications(
+  events: readonly SentEvent[],
+): ShowNotificationEvent[] {
+  return events.flatMap((event) =>
+    event.name === 'showNotification' ? [event.data] : [],
+  );
+}
+
+export function closedNotifications(
+  events: readonly SentEvent[],
+): CloseNotificationEvent[] {
+  return events.flatMap((event) =>
+    event.name === 'closeNotification' ? [event.data] : [],
   );
 }
 
