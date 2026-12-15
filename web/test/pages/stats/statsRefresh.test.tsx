@@ -531,6 +531,36 @@ describe('Stats after local midnight (AC 6, UI draft §3.2, §3.6)', () => {
     });
   });
 
+  // decisions.md: the first load counts as the answered request for its
+  // browser date.
+  it('asks no more on that browser date when the first load already answers an older date', async () => {
+    vi.setSystemTime(new Date(2026, 10, 20, 0, 1));
+    const daemon = fourDaemon();
+    await renderStats(daemon);
+    await waitFor(() => {
+      expect(daemon.api.getState).toHaveBeenCalled();
+    });
+
+    for (const minutes of [2, 3]) {
+      vi.setSystemTime(new Date(2026, 10, 20, 0, minutes));
+      await daemon.sendState(stateWith({}));
+    }
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(daemon.api.getStats).toHaveBeenCalledOnce();
+    expect(daemon.api.getExercises).toHaveBeenCalledOnce();
+    expect(lastThirtyDaysSection()).toHaveTextContent('21 Oct to 19 Nov.');
+
+    vi.setSystemTime(new Date(2026, 10, 21, 0, 1));
+    await daemon.sendState(stateWith({}));
+
+    await waitFor(() => {
+      expect(daemon.api.getStats).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('asks no more while the new-day refetch is still out', async () => {
     vi.setSystemTime(localMoment(23, 59));
     const daemon = fourDaemon();
