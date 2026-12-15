@@ -451,7 +451,7 @@ describe('Exercise data shows as text only (AC 13, SR-23)', () => {
     expect(document.querySelector('main img, main b')).toBeNull();
   });
 
-  it('has no links in the view other than the two navigation targets', async () => {
+  it('has no links in the view other than the three navigation targets', async () => {
     await renderExercises(
       fakeDaemon({
         exercises: [exerciseWith({ name: 'https://example.com' })],
@@ -462,6 +462,6 @@ describe('Exercise data shows as text only (AC 13, SR-23)', () => {
       Array.from(document.querySelectorAll('[href]'))
         .map((link) => link.getAttribute('href'))
         .filter((href) => href !== '/favicon.svg'),
-    ).toEqual(['#/', '#/exercises']);
+    ).toEqual(['#/', '#/exercises', '#/stats']);
   });
 });

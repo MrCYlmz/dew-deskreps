@@ -26,6 +26,7 @@ import {
   isOpen,
   openReminderOf,
 } from '../domain/reminders.js';
+import { computeStats, type Stats } from '../domain/stats.js';
 import { placeholderSuggestion } from '../domain/suggestion.js';
 import {
   MAX_ENTRIES,
@@ -129,6 +130,8 @@ export interface ReminderService {
   state(): ReminderState;
   entries(filter: EntryFilter): HistoryPage<LogEntry>;
   reminders(filter: ReminderFilter): HistoryPage<Reminder>;
+  // FR-23, by the clock's local date.
+  stats(): Stats;
   done(id: string): Promise<{ reminder: Reminder; entries: LogEntry[] }>;
   snooze(id: string): Promise<Reminder>;
   skip(id: string, reason?: string): Promise<Reminder>;
@@ -832,6 +835,8 @@ export function createReminderService({
         window(filter),
       );
     },
+
+    stats: () => computeStats(current().entries, clock.now()),
 
     done: (id) => serialized(() => resolveDone(id)),
 

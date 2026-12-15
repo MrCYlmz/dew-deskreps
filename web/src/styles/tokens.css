@@ -62,6 +62,8 @@
   --form-pair-min-width: 14rem;
   /* GH-7: an entry row's text column before its buttons wrap below it. */
   --entry-text-min-width: 12rem;
+  /* GH-11: the height of a 30-day bar chart; the highest day fills it. */
+  --stats-chart-height: 4rem;
 }
 
 @media (prefers-color-scheme: dark) {

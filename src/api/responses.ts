@@ -1,10 +1,12 @@
 import type { ReminderState } from '../daemon/reminder-service.js';
+import type { Stats } from '../domain/stats.js';
 import type * as Stored from '../domain/types.js';
 import type {
   Exercise,
   LogEntry,
   Reminder,
   StateResponse,
+  StatsResponse,
   Suggestion,
   WarningCode,
 } from './contract.js';
@@ -77,6 +79,29 @@ export function reminderResponse(reminder: Stored.Reminder): Reminder {
     ...(reminder.suggestion !== undefined && {
       suggestion: suggestionResponse(reminder.suggestion),
     }),
+  };
+}
+
+export function statsResponse(stats: Stats): StatsResponse {
+  return {
+    totals: stats.totals.map((totals) => ({
+      exerciseId: totals.exerciseId,
+      today: totals.today,
+      week: totals.week,
+      month: totals.month,
+      allTime: totals.allTime,
+    })),
+    daily: {
+      from: stats.daily.from,
+      to: stats.daily.to,
+      days: stats.daily.days.map((day) => ({
+        date: day.date,
+        totals: day.totals.map((dayTotal) => ({
+          exerciseId: dayTotal.exerciseId,
+          amount: dayTotal.amount,
+        })),
+      })),
+    },
   };
 }
 

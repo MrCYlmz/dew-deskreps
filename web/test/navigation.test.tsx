@@ -54,22 +54,25 @@ function exercisesHeading() {
 }
 
 describe('Views navigation (AC 8)', () => {
-  it('links Today to #/ and Exercises to #/exercises, in that order', async () => {
+  // GH-11 AC 5, UI draft §3.1: Stats is the third link.
+  it('links Today to #/, Exercises to #/exercises and Stats to #/stats, in that order', async () => {
     await renderToday(fakeDaemon());
 
     const links = within(views()).getAllByRole('link');
     expect(links.map((each) => each.textContent.trim())).toEqual([
       'Today',
       'Exercises',
+      'Stats',
     ]);
     expect(link('Today')).toHaveAttribute('href', '#/');
     expect(link('Exercises')).toHaveAttribute('href', '#/exercises');
+    expect(link('Stats')).toHaveAttribute('href', '#/stats');
   });
 
   it.each([
     { route: 'no hash', hash: '' },
     { route: '#/', hash: '#/' },
-    { route: 'an unknown hash', hash: '#/stats' },
+    { route: 'an unknown hash', hash: '#/history' },
   ])('shows Today with Today current for $route', async ({ hash }) => {
     startAt(hash);
     render(<App api={fakeDaemon().api} />);
@@ -155,7 +158,7 @@ describe('Views navigation (AC 8)', () => {
     ).toBeInTheDocument();
   });
 
-  it('puts the two links first in the tab order on Today', async () => {
+  it('puts the three links first in the tab order on Today', async () => {
     const user = userEvent.setup();
     await renderToday(fakeDaemon());
 
@@ -163,6 +166,8 @@ describe('Views navigation (AC 8)', () => {
     expect(link('Today')).toHaveFocus();
     await user.tab();
     expect(link('Exercises')).toHaveFocus();
+    await user.tab();
+    expect(link('Stats')).toHaveFocus();
   });
 });
 

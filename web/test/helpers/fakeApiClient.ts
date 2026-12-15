@@ -15,6 +15,7 @@ import type {
   Reminder,
   ShowNotificationEvent,
   StateResponse,
+  StatsResponse,
 } from '../../../src/api/contract';
 import {
   ApiError,
@@ -32,6 +33,7 @@ import {
   reminderWith,
   stateWith,
 } from './state';
+import { statsWith } from './stats';
 
 export type FakeApiClient = {
   [Method in keyof ApiClient]: Mock<ApiClient[Method]>;
@@ -50,6 +52,7 @@ export interface FakeDaemon {
   config: Config;
   missed: Reminder[];
   entries: LogEntry[];
+  stats: StatsResponse;
   sendState(state: StateResponse): Promise<void>;
   sendChanged(kind: ChangedEvent['kind']): Promise<void>;
   sendOpenLogForm(reminderId: string): Promise<void>;
@@ -69,6 +72,7 @@ interface FakeDaemonOptions {
   config?: Config;
   missed?: Reminder[];
   entries?: LogEntry[];
+  stats?: StatsResponse;
 }
 
 export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
@@ -97,6 +101,7 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
     config: options.config ?? configWith({}),
     missed: options.missed ?? [],
     entries: options.entries ?? [],
+    stats: options.stats ?? statsWith({}),
     api: {
       getState: vi.fn(() => Promise.resolve(daemon.state)),
       getExercises: vi.fn(() =>
@@ -163,6 +168,7 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
       logEntries: vi.fn((request: PostEntriesRequest) =>
         write(loggedEntries(daemon, request)),
       ),
+      getStats: vi.fn(() => Promise.resolve(daemon.stats)),
       getEntries: vi.fn((query: EntriesQuery) =>
         Promise.resolve(entriesPage(daemon.entries, query)),
       ),

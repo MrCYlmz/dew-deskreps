@@ -4,6 +4,7 @@ import type {
   ExercisesResponse,
   RemindersResponse,
   StateResponse,
+  StatsResponse,
 } from '../../../src/api/contract';
 import { ApiError, createApiClient } from '../../src/api/client';
 import {
@@ -20,6 +21,7 @@ import {
   reminderWith,
   stateWith,
 } from '../helpers/state';
+import { fourExercisesStats } from '../helpers/stats';
 
 type FetchMock = Mock<typeof fetch>;
 
@@ -103,6 +105,7 @@ const state: StateResponse = stateWith({
 });
 const exercises: ExercisesResponse = { exercises: [pushUps, plank] };
 const config: ConfigResponse = configWith({});
+const stats: StatsResponse = fourExercisesStats;
 const missed: RemindersResponse = {
   reminders: [missedReminderWith({})],
   total: 1,
@@ -162,6 +165,42 @@ describe('createApiClient reads', () => {
   });
 });
 
+describe('createApiClient().getStats (GH-11 AC 1, 5)', () => {
+  it('requests GET /api/stats with no query and resolves with the parsed stats', async () => {
+    const fetchMock = answeringJson(stats);
+
+    await expect(createApiClient().getStats()).resolves.toEqual(stats);
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const sent = await sentRequest(fetchMock);
+    expect(sent.path).toBe('/api/stats');
+    expect(sent.query).toEqual({});
+    expect(sent.method).toBe('GET');
+  });
+
+  it('rejects as unreadable when the 30 days are not 30', async () => {
+    answeringJson({
+      ...stats,
+      daily: { ...stats.daily, days: stats.daily.days.slice(1) },
+    });
+
+    expect((await failureOf(createApiClient().getStats())).failure).toEqual({
+      kind: 'unreadable',
+    });
+  });
+
+  it('rejects as unreadable when a day is not a date', async () => {
+    answeringJson({
+      ...stats,
+      daily: { ...stats.daily, to: 'today' },
+    });
+
+    expect((await failureOf(createApiClient().getStats())).failure).toEqual({
+      kind: 'unreadable',
+    });
+  });
+});
+
 // AC 1: a 2xx body that breaks the contract is a failed request.
 describe.each([
   {
@@ -181,6 +220,15 @@ describe.each([
     call: () => createApiClient().getConfig(),
     missingField: { ...config, snoozeMinutes: undefined },
     wrongType: { ...config, skipReasons: 'tired' },
+  },
+  {
+    read: 'getStats',
+    call: () => createApiClient().getStats(),
+    missingField: { totals: stats.totals },
+    wrongType: {
+      ...stats,
+      totals: [{ ...stats.totals[0], today: '20' }],
+    },
   },
   {
     read: 'getMissedReminders',

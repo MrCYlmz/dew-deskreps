@@ -19,6 +19,7 @@ import {
   SnoozeResponseSchema,
   StateEventSchema,
   StateResponseSchema,
+  StatsResponseSchema,
   type ChangedEvent,
   type ConfigResponse,
   type DoneResponse,
@@ -42,6 +43,7 @@ import {
   type SkipResponse,
   type SnoozeResponse,
   type StateResponse,
+  type StatsResponse,
 } from '../../../src/api/contract';
 
 export type ApiFailure =
@@ -106,6 +108,7 @@ export interface ApiClient {
     request: PatchEntryRequest,
   ): Promise<PatchEntryResponse>;
   deleteEntry(entryId: string): Promise<void>;
+  getStats(): Promise<StatsResponse>;
   pause(request: PauseRequest): Promise<PauseResponse>;
   resume(): Promise<void>;
   // Opens the one EventSource; the returned function closes it.
@@ -245,6 +248,7 @@ export function createApiClient(): ApiClient {
       const response = await send(entryPath(entryId), {}, 'DELETE');
       if (!response.ok) throw await failureOf(response);
     },
+    getStats: () => request(StatsResponseSchema, '/api/stats'),
     pause: (pauseRequest) =>
       request(PauseResponseSchema, '/api/pause', pauseRequest),
     async resume() {
