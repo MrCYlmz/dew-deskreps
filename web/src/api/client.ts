@@ -1,6 +1,7 @@
 import type { z } from 'zod';
 import {
   ChangedEventSchema,
+  CloseNotificationEventSchema,
   ConfigResponseSchema,
   DoneResponseSchema,
   EntriesResponseSchema,
@@ -13,6 +14,7 @@ import {
   PostEntriesResponseSchema,
   PostExerciseResponseSchema,
   RemindersResponseSchema,
+  ShowNotificationEventSchema,
   SkipResponseSchema,
   SnoozeResponseSchema,
   StateEventSchema,
@@ -35,6 +37,7 @@ import {
   type PostExerciseRequest,
   type PostExerciseResponse,
   type RemindersResponse,
+  type ShowNotificationEvent,
   type SkipRequest,
   type SkipResponse,
   type SnoozeResponse,
@@ -69,6 +72,15 @@ export interface EventHandlers {
   // A notification's body was clicked: every tab opens the log form for that
   // reminder (FR-9).
   onOpenLogForm(reminderId: string): void;
+  // A reminder fired or nags and this tab shows it (GH-55, SPEC §5).
+  onShowNotification(notification: ShowNotificationEvent): void;
+  // The reminder is no longer pending: its browser notification closes.
+  onCloseNotification(reminderId: string): void;
+}
+
+export interface SubscribeOptions {
+  // The tab can show browser notifications: its permission is granted (A60).
+  notifications: boolean;
 }
 
 export interface ApiClient {
@@ -97,7 +109,7 @@ export interface ApiClient {
   pause(request: PauseRequest): Promise<PauseResponse>;
   resume(): Promise<void>;
   // Opens the one EventSource; the returned function closes it.
-  subscribe(handlers: EventHandlers): () => void;
+  subscribe(handlers: EventHandlers, options?: SubscribeOptions): () => void;
 }
 
 type WriteMethod = 'POST' | 'PATCH' | 'DELETE';
@@ -240,8 +252,10 @@ export function createApiClient(): ApiClient {
       const response = await send('/api/resume', {});
       if (!response.ok) throw await failureOf(response);
     },
-    subscribe(handlers) {
-      const source = new EventSource('/api/events');
+    subscribe(handlers, options) {
+      const source = new EventSource(
+        options?.notifications ? '/api/events?notifications=on' : '/api/events',
+      );
       source.addEventListener('state', (event: MessageEvent<string>) => {
         const state = parseEvent(StateEventSchema, event);
         if (state) handlers.onState(state);
@@ -254,6 +268,20 @@ export function createApiClient(): ApiClient {
         const opened = parseEvent(OpenLogFormEventSchema, event);
         if (opened) handlers.onOpenLogForm(opened.reminderId);
       });
+      source.addEventListener(
+        'showNotification',
+        (event: MessageEvent<string>) => {
+          const shown = parseEvent(ShowNotificationEventSchema, event);
+          if (shown) handlers.onShowNotification(shown);
+        },
+      );
+      source.addEventListener(
+        'closeNotification',
+        (event: MessageEvent<string>) => {
+          const closed = parseEvent(CloseNotificationEventSchema, event);
+          if (closed) handlers.onCloseNotification(closed.reminderId);
+        },
+      );
       // A retry before the first open is still the first connection.
       let stream: 'connecting' | 'open' | 'lost' = 'connecting';
       source.addEventListener('open', () => {

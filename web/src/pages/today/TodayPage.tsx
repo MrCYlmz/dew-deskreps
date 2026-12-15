@@ -4,6 +4,7 @@ import { Announcer } from '../../components/atoms/Announcer';
 import { WarningList } from '../../components/molecules/WarningList';
 import { MissedReminders } from '../../components/organisms/MissedReminders';
 import { NextReminder } from '../../components/organisms/NextReminder';
+import { NotificationOffer } from '../../components/organisms/NotificationOffer';
 import { PauseControl } from '../../components/organisms/PauseControl';
 import { LogForm } from '../../components/organisms/LogForm';
 import { LogPlace } from '../../components/organisms/LogPlace';
@@ -173,6 +174,17 @@ function TodayContent({ viewModel }: { viewModel: TodayReady }) {
           onPause={viewModel.onPause}
           onResume={viewModel.onResume}
         />
+      }
+      notifications={
+        viewModel.notificationOffer && (
+          <NotificationOffer
+            desktopNotifications={
+              viewModel.notificationOffer.desktopNotifications
+            }
+            busy={viewModel.notificationOffer.asking}
+            onTurnOn={viewModel.onTurnOnNotifications}
+          />
+        )
       }
       missed={
         <MissedReminders
