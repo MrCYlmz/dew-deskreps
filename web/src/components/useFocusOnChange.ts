@@ -12,7 +12,7 @@ export function useFocusOnChange<Container extends HTMLElement>(
   const lastFocused = useRef<Element | null>(null);
   const shownKey = useRef(key);
 
-  // At commit, so focus that moves in before the next paint is not missed.
+  // With the first commit, so focus that lands before the first paint counts.
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -48,6 +48,9 @@ export function useFocusOnChange<Container extends HTMLElement>(
       lastFocused.current !== null &&
       !lastFocused.current.isConnected;
     if (focusInside || focusLost) findTarget(container)?.focus();
+    // The element is gone, so it no longer says where focus was; kept, it
+    // would pull focus back on a later change.
+    if (focusLost) lastFocused.current = null;
   });
 
   return containerRef;

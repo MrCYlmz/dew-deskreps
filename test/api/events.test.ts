@@ -13,6 +13,8 @@ import { daemonRequest, ownHost, securityHeaders } from '../helpers/http.js';
 import {
   connectTab,
   openEventStream,
+  settle,
+  SHOWS_NOTIFICATIONS,
   type EventStream,
 } from '../helpers/sse.js';
 
@@ -354,5 +356,150 @@ describe('HEAD /api/events', () => {
     await head(app);
 
     expect(app.events.hasClients()).toBe(false);
+  });
+});
+
+// GH-55 AC 2: a tab whose notification permission is granted connects with
+// `?notifications=on`; any other parameter or value is refused (SPEC §7,
+// A60, SR-31).
+describe('GH-55 AC 2: GET /api/events?notifications=on', () => {
+  async function openWith(app: TestApp, query: string): Promise<EventStream> {
+    const stream = await openEventStream(app, { query });
+    streams.push(stream);
+    return stream;
+  }
+
+  test('answers 200 with a stream whose first frame is the state', async () => {
+    const app = await open();
+
+    const stream = await openWith(app, SHOWS_NOTIFICATIONS);
+
+    expect(stream.response.status).toBe(200);
+    expect(stream.response.headers.get('content-type')).toBe(
+      'text/event-stream',
+    );
+    expect(await stream.next()).toEqual({
+      type: 'event',
+      name: 'state',
+      data: await app.state(),
+    });
+  });
+
+  test.each([
+    '?notifications=off',
+    '?notifications=ON',
+    '?notifications=',
+    '?notifications=true',
+    '?other=on',
+    '?notifications=on&other=on',
+  ])('%s answers 400 invalid_request', async (query) => {
+    const app = await open();
+
+    await expectError(
+      (await openWith(app, query)).response,
+      400,
+      'invalid_request',
+    );
+  });
+
+  test('a refused query takes no stream: after 8 of them, 8 tabs still connect', async () => {
+    const app = await open();
+    for (let index = 0; index < MAX_STREAMS; index++) {
+      await openWith(app, '?notifications=off');
+    }
+
+    const opened = await tabs(app, MAX_STREAMS);
+
+    expect(opened).toHaveLength(MAX_STREAMS);
+    expect(app.events.hasClients()).toBe(true);
+  });
+
+  test('a refused query is no connected client', async () => {
+    const app = await open();
+
+    await openWith(app, '?notifications=off');
+    await settle();
+
+    expect(app.events.hasClients()).toBe(false);
+  });
+
+  test('streams with notifications=on count toward the 8 streams (SR-6)', async () => {
+    const app = await open();
+    for (let index = 0; index < MAX_STREAMS; index++) {
+      streams.push(await connectTab(app, { showsNotifications: true }));
+    }
+
+    await expectError(
+      (await openWith(app, SHOWS_NOTIFICATIONS)).response,
+      503,
+      'too_many_streams',
+    );
+  });
+
+  // Checks that fail together: the query is parsed with its schema before
+  // the stream limit is looked at (a route parses its input first).
+  test('with every stream taken, a refused query still answers 400 invalid_request', async () => {
+    const app = await open();
+    await tabs(app, MAX_STREAMS);
+
+    await expectError(
+      (await openWith(app, '?notifications=off')).response,
+      400,
+      'invalid_request',
+    );
+  });
+
+  // SR-31: only a stream from the own origin can claim it shows
+  // notifications (SR-30).
+  test('a cross-site request with notifications=on answers 403 forbidden_origin', async () => {
+    const app = await open();
+
+    await expectError(
+      await app.send(`/api/events${SHOWS_NOTIFICATIONS}`, {
+        headers: { 'sec-fetch-site': 'cross-site' },
+      }),
+      403,
+      'forbidden_origin',
+    );
+  });
+
+  test('a foreign Host with notifications=on answers 403 forbidden_host', async () => {
+    const app = await open();
+
+    await expectError(
+      await app.app.request(
+        daemonRequest(`/api/events${SHOWS_NOTIFICATIONS}`, {
+          host: 'evil.example:4777',
+        }),
+      ),
+      403,
+      'forbidden_host',
+    );
+  });
+
+  test('a foreign Host with a refused query answers 403 forbidden_host, before the query is parsed', async () => {
+    const app = await open();
+
+    await expectError(
+      await app.app.request(
+        daemonRequest('/api/events?notifications=off', {
+          host: 'evil.example:4777',
+        }),
+      ),
+      403,
+      'forbidden_host',
+    );
+  });
+
+  test('a cross-site request with a refused query answers 403 forbidden_origin, before the query is parsed', async () => {
+    const app = await open();
+
+    await expectError(
+      await app.send('/api/events?notifications=off', {
+        headers: { 'sec-fetch-site': 'cross-site' },
+      }),
+      403,
+      'forbidden_origin',
+    );
   });
 });

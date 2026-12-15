@@ -16,11 +16,15 @@ export interface EventHub extends LiveUpdates {
   // The GET /api/state body, sent on connect and after each change. Set by
   // createApp, which holds what the body is built from.
   readStateFrom(state: () => StateResponse): void;
-  // Answers GET /api/events once the security baseline has passed it.
-  connect(c: Context): Response;
+  // Answers GET /api/events once the security baseline and the query schema
+  // have passed it; `showsNotifications` for `?notifications=on` (A60).
+  connect(c: Context, showsNotifications: boolean): Response;
   // For the clean stop: ends every open stream and stops the hub's timers,
   // so the server can close while tabs are connected.
   close(): void;
+  // Resolves once every stream close() ended has sent what was written to it
+  // (closeNotification at the stop, SPEC §5).
+  ended(): Promise<void>;
 }
 
 export interface EventHubOptions {
@@ -36,6 +40,10 @@ interface Handoff {
 export function createEventHub({ clock }: EventHubOptions): EventHub {
   // Each client with the function that ends its stream.
   const clients = new Map<SSEStreamingApi, () => void>();
+  // The streams close() ended, until they have sent what was written to them.
+  const closing: Promise<void>[] = [];
+  // The clients that can show notifications (A60).
+  const notifying = new Set<SSEStreamingApi>();
   let readState: (() => StateResponse) | undefined;
   let handoff: Handoff | undefined;
   let closed = false;
@@ -46,9 +54,11 @@ export function createEventHub({ clock }: EventHubOptions): EventHub {
     name: Name,
     data: EventData[Name],
   ): void {
-    // Never rejects: StreamingApi.write swallows write errors, and the name
-    // holds no line break.
-    void client.writeSSE({ event: name, data: JSON.stringify(data) });
+    // Not writeSSE: it awaits before it writes, so an event sent just before
+    // close() (closeNotification at the stop, SPEC §5) would come after the
+    // stream's end and be lost. Never rejects: StreamingApi.write swallows
+    // write errors. JSON escapes every line break, and the name holds none.
+    void client.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
   }
 
   function broadcast<Name extends EventName>(
@@ -100,7 +110,19 @@ export function createEventHub({ clock }: EventHubOptions): EventHub {
       broadcast('changed', { kind });
     },
 
-    connect(c) {
+    canShowNotifications: () => notifying.size > 0,
+
+    showNotification(reminderId, { title, body }) {
+      for (const client of notifying) {
+        send(client, 'showNotification', { reminderId, title, body });
+      }
+    },
+
+    closeNotification(reminderId) {
+      broadcast('closeNotification', { reminderId });
+    },
+
+    connect(c, showsNotifications) {
       // The daemon is stopping; 204 tells EventSource not to reconnect.
       if (closed) return c.body(null, 204);
       // SR-6: refused before a stream exists, so it takes no slot.
@@ -127,10 +149,12 @@ export function createEventHub({ clock }: EventHubOptions): EventHub {
         const ended = new Promise<void>((resolve) => {
           const end = () => {
             clients.delete(client);
+            notifying.delete(client);
             stopPing();
             resolve();
           };
           clients.set(client, end);
+          if (showsNotifications) notifying.add(client);
           client.onAbort(end);
         });
 
@@ -146,7 +170,16 @@ export function createEventHub({ clock }: EventHubOptions): EventHub {
 
     close() {
       closed = true;
-      for (const end of [...clients.values()]) end();
+      for (const [client, end] of [...clients]) {
+        end();
+        // At once, behind the events already written; Hono's own close when
+        // the stream's callback returns is then a no-op.
+        closing.push(client.close());
+      }
+    },
+
+    async ended() {
+      await Promise.all(closing);
     },
   };
 }

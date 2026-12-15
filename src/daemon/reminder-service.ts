@@ -7,6 +7,7 @@ import {
   type HistoryPage,
   type HistoryWindow,
 } from '../domain/history.js';
+import { reminderTexts } from '../domain/notification-texts.js';
 import type {
   ChangeKind,
   Clock,
@@ -157,8 +158,8 @@ export interface ReminderService {
   // FR-27: every open reminder becomes missed at `at`, in one write.
   markOpenRemindersMissed(at: Date): Promise<void>;
   // The daemon's stop has begun: no notification is shown and no
-  // notification action is taken from now on (AC 16). The stop itself ends
-  // the open notification's process.
+  // notification action is taken from now on (AC 16). The tabs are told to
+  // close the open notification at once; the stop itself ends its process.
   beginStop(): void;
 }
 
@@ -208,8 +209,10 @@ export function createReminderService({
   // day sends the state even when nothing else changed.
   let tickDay = localDateOf(startedAt.toISOString());
   let newDay = false;
-  // SPEC §5 lifecycle: at most one notification, for the pending reminder.
-  let shown: { reminderId: string; notification: OpenNotification } | undefined;
+  // SPEC §5 lifecycle: at most one notification, for the pending reminder;
+  // `desktop` is undefined when it shows in the tabs (FR-7, A60).
+  let shown:
+    { reminderId: string; desktop: OpenNotification | undefined } | undefined;
   // A reminder this step made pending or nagged, to notify once the step
   // ends.
   let fired: Reminder | undefined;
@@ -360,8 +363,8 @@ export function createReminderService({
 
   // After every step (SPEC §5 lifecycle, SR-13): the notification closes
   // once its reminder leaves pending by any path, or a pause starts; a
-  // reminder the step fired or nagged plays its sound and gets a new one
-  // (FR-7, FR-12).
+  // reminder the step fired or nagged plays its sound and gets a new one,
+  // in the tabs that can show it, else on the desktop (FR-7, FR-12, A60).
   function followNotification(): void {
     const open = openReminderOf(current().reminders);
     const stillShown =
@@ -371,11 +374,18 @@ export function createReminderService({
       pausedUntil === undefined &&
       open?.id === shown.reminderId &&
       open.status === 'pending';
+    const firing = fired ?? nagged;
+    const toTabs = firing !== undefined && events.canShowNotifications();
     if (shown !== undefined && !stillShown) {
-      shown.notification.close();
+      shown.desktop?.close();
+      // FR-12: a nag shown in the tabs again replaces the old one there
+      // through its tag; a nag moving to the desktop leaves none behind.
+      const renewed = firing?.id === shown.reminderId;
+      if (!renewed || (shown.desktop === undefined && !toTabs)) {
+        events.closeNotification(shown.reminderId);
+      }
       shown = undefined;
     }
-    const firing = fired ?? nagged;
     const soundName = fired === undefined ? 'nag' : 'reminder';
     fired = undefined;
     nagged = undefined;
@@ -385,8 +395,13 @@ export function createReminderService({
     playing.catch((error: unknown) => {
       logger.warn(`the ${soundName} sound failed: ${messageOf(error)}`);
     });
+    if (toTabs) {
+      events.showNotification(firing.id, reminderTexts(noticeFor(firing)));
+      shown = { reminderId: firing.id, desktop: undefined };
+      return;
+    }
     const notification = notifier.showReminder(noticeFor(firing));
-    shown = { reminderId: firing.id, notification };
+    shown = { reminderId: firing.id, desktop: notification };
     void notification.outcome.then((action) =>
       serialized(() => actOn(notification, firing.id, action)).catch(
         (error: unknown) => {
@@ -425,7 +440,7 @@ export function createReminderService({
     reminderId: string,
     action: NotificationAction | undefined,
   ): Promise<void> {
-    if (stopping || shown?.notification !== notification) return;
+    if (stopping || shown?.desktop !== notification) return;
     if (action === undefined) {
       // notify-send missing or failing is logged where it happens (AC 9).
       if (!notification.shown) return;
@@ -1024,6 +1039,8 @@ export function createReminderService({
 
     beginStop() {
       stopping = true;
+      // SPEC §5: before the stop ends the streams.
+      if (shown !== undefined) events.closeNotification(shown.reminderId);
     },
 
     markOpenRemindersMissed: (at) =>

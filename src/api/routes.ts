@@ -10,6 +10,7 @@ import {
   DoneRequestSchema,
   EntryIdParamsSchema,
   EntriesQuerySchema,
+  EventsQuerySchema,
   ExerciseIdParamsSchema,
   PatchEntryRequestSchema,
   PatchExerciseRequestSchema,
@@ -80,7 +81,11 @@ export function registerRoutes(
     return c.json(body);
   });
 
-  app.get('/api/events', (c) => events.connect(c));
+  app.get(
+    '/api/events',
+    zValidator('query', EventsQuerySchema, rejectInvalid, plainMessages),
+    (c) => events.connect(c, c.req.valid('query').notifications === 'on'),
+  );
 
   app.get('/api/config', (c) => {
     const body: ConfigResponse = config();

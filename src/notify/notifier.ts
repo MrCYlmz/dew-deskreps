@@ -1,4 +1,5 @@
 import { CHILD_TIMEOUT_MS } from '../config.js';
+import { reminderTexts } from '../domain/notification-texts.js';
 import type {
   Logger,
   NotificationAction,
@@ -21,9 +22,6 @@ export interface NotifierOptions {
 
 // The texts of the approved GH-4 UI draft (§1).
 const APP_NAME = 'DeskReps';
-const REMINDER_SUMMARY = 'Time to move';
-const WITH_SUGGESTION_LINE_2 = 'Click to log something else.';
-const WITHOUT_SUGGESTION = 'No exercise to suggest.\nClick to log one.';
 const DEFAULT_LABEL = 'Log other…';
 const DONE_LABEL = 'Done';
 const SKIP_LABEL = 'Skip';
@@ -57,6 +55,7 @@ export function createNotifier({
   return {
     showReminder(notice) {
       if (notifySend === undefined) return NOT_SHOWN;
+      const { title, body } = reminderTexts(notice);
       const program = run(
         notifySend,
         [
@@ -67,8 +66,8 @@ export function createNotifier({
           ...actionOptions(notice),
           // SR-8: the texts are data, never options.
           '--',
-          REMINDER_SUMMARY,
-          escapeMarkup(reminderBody(notice)),
+          title,
+          escapeMarkup(body),
         ],
         { env: NOTIFY_ENV },
       );
@@ -143,14 +142,6 @@ function actionOptions({
     `--action=snooze=Snooze ${String(snoozeMinutes)} min`,
     `--action=skip=${SKIP_LABEL}`,
   ];
-}
-
-function reminderBody({ suggestion }: ReminderNotice): string {
-  if (suggestion === undefined) return WITHOUT_SUGGESTION;
-  const { exerciseName, amount, unit } = suggestion;
-  const singular = unit === 'reps' ? 'rep' : 'second';
-  const unitText = amount === 1 ? singular : unit;
-  return `${exerciseName}: ${String(amount)} ${unitText}?\n${WITH_SUGGESTION_LINE_2}`;
 }
 
 // SR-9: the body is markup to the notification server; `&` goes first.

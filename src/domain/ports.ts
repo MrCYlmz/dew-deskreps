@@ -1,3 +1,4 @@
+import type { ReminderTexts } from './notification-texts.js';
 import type { DataFile, Unit } from './types.js';
 
 export interface Clock {
@@ -41,6 +42,15 @@ export interface LiveUpdates {
   stateChanged(): void;
   // Stored data of that kind changed: every client refetches it.
   changed(kind: ChangeKind): void;
+  // True while any client that can show notifications holds the stream open
+  // (A60).
+  canShowNotifications(): boolean;
+  // A reminder fired or nags: every client that can show notifications shows
+  // it as a browser notification, instead of the desktop one (FR-7, SPEC §5).
+  showNotification(reminderId: string, texts: ReminderTexts): void;
+  // The reminder's notification closes: every client closes its browser
+  // notification of it, if it shows one (SPEC §5).
+  closeNotification(reminderId: string): void;
 }
 
 // The actions of a reminder notification; `default` is the body click

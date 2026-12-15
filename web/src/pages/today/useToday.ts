@@ -19,6 +19,7 @@ import type {
   EntryPanel,
 } from '../../components/organisms/TodaysEntries';
 import { actionErrorText, type ActionName } from '../../logic/actionError';
+import { showsDesktopNotifications } from '../../logic/browserNotification';
 import { entryChanges } from '../../logic/entryEdit';
 import { formatClockTime } from '../../logic/formatClockTime';
 import { formatDueTime } from '../../logic/formatDueTime';
@@ -44,6 +45,7 @@ import {
   withEntry,
   withoutEntry,
 } from '../../logic/todaysEntries';
+import type { NotificationPermissionControl } from '../useNotificationPermission';
 
 export type RefetchKind = ChangedEvent['kind'];
 
@@ -82,6 +84,15 @@ export interface LogFormStatus {
   focusRequest: number;
   busy: boolean;
   failure: ShownLogFailure | null;
+}
+
+// The offer to turn on notifications, shown while the permission is
+// undecided (GH-55 AC 1, UI draft §3).
+export interface NotificationOfferStatus {
+  // True while the browser's prompt is open.
+  asking: boolean;
+  // False while no desktop notification shows instead (§5).
+  desktopNotifications: boolean;
 }
 
 export interface TodayReady {
@@ -125,6 +136,8 @@ export interface TodayReady {
   onCloseEntryPanel: () => void;
   onSaveEntry: (entry: LogEntry, values: LogFormValues) => void;
   onDeleteEntry: (entry: LogEntry) => void;
+  notificationOffer: NotificationOfferStatus | null;
+  onTurnOnNotifications: () => void;
 }
 
 // The entries of one local date, as one complete set of pages.
@@ -144,6 +157,16 @@ const PAUSE = 'pause';
 const missedKey = (reminderId: string) => `missed:${reminderId}`;
 // The most GET /api/entries returns at once (decisions 2026-11-28).
 const ENTRIES_PAGE_LIMIT = 500;
+// Spoken when the browser's prompt is answered (GH-55 UI draft §3.2).
+const permissionAnswers: Record<
+  Exclude<NotificationPermission, 'default'>,
+  string
+> = {
+  granted:
+    'Notifications are on. Reminders show as browser notifications while this tab is open.',
+  denied:
+    'Notifications are blocked. Reminders show as desktop notifications. To allow them later, use the site settings in the address bar.',
+};
 
 // Keeps the actions still in flight and drops the finished ones with their
 // errors, for the keys `matches` picks.
@@ -160,6 +183,7 @@ function clearErrors(
 
 export function useToday(
   api: ApiClient,
+  notifications: NotificationPermissionControl,
   logFormRequest: LogFormRequest | null,
   onLogFormRequestTaken: (requestId: number) => void,
 ): TodayViewModel {
@@ -189,6 +213,7 @@ export function useToday(
   );
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [entryFocus, setEntryFocus] = useState<EntryFocusRequest | null>(null);
+  const [askingPermission, setAskingPermission] = useState(false);
 
   const mounted = useRef(true);
   // Only the newest request of each kind may land, so a slow old answer never
@@ -337,6 +362,9 @@ export function useToday(
       // The app hands the event over as `logFormRequest`, also when it
       // arrives on another view (UI draft Q15).
       onOpenLogForm: () => undefined,
+      // The app shows and closes browser notifications on every view.
+      onShowNotification: () => undefined,
+      onCloseNotification: () => undefined,
     });
     void loadState();
     refetch('exercises');
@@ -518,6 +546,22 @@ export function useToday(
           closeIfResolvedElsewhere();
         },
       );
+  }
+
+  // The prompt's answer is announced; a dismissed prompt leaves the offer as
+  // it was (UI draft §3.2).
+  function turnOnNotifications(): void {
+    setAskingPermission(true);
+    notifications.request().then(
+      (answer) => {
+        if (!mounted.current) return;
+        setAskingPermission(false);
+        if (answer !== 'default') announce(permissionAnswers[answer]);
+      },
+      () => {
+        if (mounted.current) setAskingPermission(false);
+      },
+    );
   }
 
   function announce(text: string): void {
@@ -876,5 +920,13 @@ export function useToday(
     },
     onSaveEntry: saveEntry,
     onDeleteEntry: deleteEntry,
+    notificationOffer:
+      notifications.permission === 'default'
+        ? {
+            asking: askingPermission,
+            desktopNotifications: showsDesktopNotifications(state.warnings),
+          }
+        : null,
+    onTurnOnNotifications: turnOnNotifications,
   };
 }
