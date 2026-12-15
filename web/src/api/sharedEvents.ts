@@ -21,12 +21,21 @@ export function shareEvents(
   let unsubscribe: (() => void) | null = null;
   let closed = false;
   let claim = notifications;
+  // Set from a swap of streams until the new one sends its first state.
+  let swapped = false;
 
   function open(): void {
     unsubscribe = client.subscribe(
       {
         onState(state) {
           for (const handlers of subscribers) handlers.onState(state);
+          // A swapped stream counts as connected at its first state, which
+          // the daemon sends on connect (§7); a refetch before it could miss
+          // a change.
+          if (swapped) {
+            swapped = false;
+            for (const handlers of subscribers) handlers.onReconnected();
+          }
         },
         onChanged(kind) {
           for (const handlers of subscribers) handlers.onChanged(kind);
@@ -77,10 +86,10 @@ export function shareEvents(
       // which connects with the claim then.
       if (!unsubscribe || closed) return;
       unsubscribe();
+      // `changed` events sent between the two streams are lost, so the views
+      // refetch as on a reconnect.
+      swapped = true;
       open();
-      // `changed` events sent between the two streams are lost; the daemon
-      // sends a fresh state on connect.
-      for (const handlers of subscribers) handlers.onReconnected();
     },
     close() {
       unsubscribe?.();

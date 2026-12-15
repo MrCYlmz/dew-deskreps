@@ -17,7 +17,10 @@ export function useNotificationPermission(): NotificationPermissionControl {
   const [permission, setPermission] = useState(currentPermission);
 
   useEffect(() => {
-    if (!('Notification' in globalThis)) return;
+    // Without the Permissions API the tab follows only its own requests.
+    if (!('Notification' in globalThis) || !('permissions' in navigator)) {
+      return;
+    }
     let following = true;
     let status: PermissionStatus | null = null;
     const follow = () => {

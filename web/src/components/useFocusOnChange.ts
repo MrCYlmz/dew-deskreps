@@ -48,6 +48,9 @@ export function useFocusOnChange<Container extends HTMLElement>(
       lastFocused.current !== null &&
       !lastFocused.current.isConnected;
     if (focusInside || focusLost) findTarget(container)?.focus();
+    // The element is gone, so it no longer says where focus was; kept, it
+    // would pull focus back on a later change.
+    if (focusLost) lastFocused.current = null;
   });
 
   return containerRef;
