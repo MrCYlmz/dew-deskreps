@@ -471,6 +471,55 @@ describe('Stats after local midnight (AC 6, UI draft §3.2, §3.6)', () => {
     expect(daemon.api.getStats).toHaveBeenCalledTimes(2);
   });
 
+  // Review round 1, minor 2: the shown `daily.to` still differs, so the next
+  // state asks again (UI draft §3.2).
+  it('asks again on the next state of the new date when the new-day refetch failed', async () => {
+    vi.setSystemTime(localMoment(23, 59));
+    const daemon = fourDaemon();
+    await renderStats(daemon);
+
+    vi.setSystemTime(new Date(2026, 10, 20, 0, 1));
+    daemon.stats = nextDay;
+    daemon.api.getStats.mockRejectedValueOnce(daemonUnreachable());
+    await daemon.sendState(stateWith({}));
+    expect(await findAlertWithText(statsRefreshFailed)).toBeInTheDocument();
+    expect(lastThirtyDaysSection()).toHaveTextContent('21 Oct to 19 Nov.');
+
+    vi.setSystemTime(new Date(2026, 10, 20, 0, 2));
+    await daemon.sendState(stateWith({}));
+
+    await waitFor(() => {
+      expect(lastThirtyDaysSection()).toHaveTextContent('22 Oct to 20 Nov.');
+    });
+    expect(daemon.api.getStats).toHaveBeenCalledTimes(3);
+    expect(daemon.api.getExercises).toHaveBeenCalledTimes(3);
+    expect(alertTexts()).not.toContain(statsRefreshFailed);
+  });
+
+  it('asks no more while the new-day refetch is still out', async () => {
+    vi.setSystemTime(localMoment(23, 59));
+    const daemon = fourDaemon();
+    await renderStats(daemon);
+    const newDay = deferred<StatsResponse>();
+    daemon.api.getStats.mockReturnValueOnce(newDay.promise);
+
+    vi.setSystemTime(new Date(2026, 10, 20, 0, 1));
+    await daemon.sendState(stateWith({}));
+    vi.setSystemTime(new Date(2026, 10, 20, 0, 2));
+    await daemon.sendState(stateWith({}));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(daemon.api.getStats).toHaveBeenCalledTimes(2);
+    await act(() => {
+      newDay.resolve(nextDay);
+    });
+    await waitFor(() => {
+      expect(lastThirtyDaysSection()).toHaveTextContent('22 Oct to 20 Nov.');
+    });
+  });
+
   it('keeps an open day table open across the new day', async () => {
     const user = userEvent.setup();
     vi.setSystemTime(localMoment(23, 59));
