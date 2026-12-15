@@ -13,12 +13,14 @@ import type {
   PostEntriesResponse,
   PostExerciseRequest,
   Reminder,
+  ShowNotificationEvent,
   StateResponse,
 } from '../../../src/api/contract';
 import {
   ApiError,
   type ApiClient,
   type EventHandlers,
+  type SubscribeOptions,
 } from '../../src/api/client';
 import {
   NEW_ENTRY_ID,
@@ -37,7 +39,7 @@ export type FakeApiClient = {
 
 // A fake daemon behind the API client: the GETs answer with its current
 // fields, the writes answer as the daemon would on success, and the test
-// pushes events through the handlers the view subscribed with. A write first
+// pushes events through the one stream the app holds open. A write first
 // applies the change set with `changeOnWrite`, so a refetch after it reads the
 // daemon's new data; an exercise or entry write also stores what it answers
 // with, as the daemon does.
@@ -51,6 +53,11 @@ export interface FakeDaemon {
   sendState(state: StateResponse): Promise<void>;
   sendChanged(kind: ChangedEvent['kind']): Promise<void>;
   sendOpenLogForm(reminderId: string): Promise<void>;
+  sendShowNotification(notification: ShowNotificationEvent): Promise<void>;
+  sendCloseNotification(reminderId: string): Promise<void>;
+  // The streams the app holds open, each with whether it claims it can show
+  // notifications (`?notifications=on`, SPEC §7, A60).
+  openStreams(): { notifications: boolean }[];
   closeStream(): Promise<void>;
   reconnectStream(): Promise<void>;
   changeOnWrite(change: () => void): void;
@@ -65,7 +72,7 @@ interface FakeDaemonOptions {
 }
 
 export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
-  let handlers: EventHandlers | undefined;
+  let streams: { handlers: EventHandlers; notifications: boolean }[] = [];
   let writeChange: (() => void) | undefined;
 
   function write<T>(answer: T): Promise<T> {
@@ -73,11 +80,15 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
     return Promise.resolve(answer);
   }
 
+  // The app holds one stream at a time (GH-6 UI draft §2).
   function subscribedHandlers(): EventHandlers {
-    if (!handlers) {
-      throw new Error('the app has not subscribed to /api/events');
+    const [stream] = streams;
+    if (streams.length !== 1 || !stream) {
+      throw new Error(
+        `expected the app to hold one stream on /api/events, found ${String(streams.length)}`,
+      );
     }
-    return handlers;
+    return stream.handlers;
   }
 
   const daemon: FakeDaemon = {
@@ -175,12 +186,18 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
       }),
       pause: vi.fn(() => write({ pause: { until: isoFromLocalTime(12, 30) } })),
       resume: vi.fn(() => write(undefined)),
-      subscribe: vi.fn((subscriber: EventHandlers) => {
-        handlers = subscriber;
-        return () => {
-          handlers = undefined;
-        };
-      }),
+      subscribe: vi.fn(
+        (subscriber: EventHandlers, options?: SubscribeOptions) => {
+          const stream = {
+            handlers: subscriber,
+            notifications: options?.notifications === true,
+          };
+          streams = [...streams, stream];
+          return () => {
+            streams = streams.filter((open) => open !== stream);
+          };
+        },
+      ),
     },
     async sendState(state) {
       daemon.state = state;
@@ -197,6 +214,19 @@ export function fakeDaemon(options: FakeDaemonOptions = {}): FakeDaemon {
       await act(() => {
         subscribedHandlers().onOpenLogForm(reminderId);
       });
+    },
+    async sendShowNotification(notification) {
+      await act(() => {
+        subscribedHandlers().onShowNotification(notification);
+      });
+    },
+    async sendCloseNotification(reminderId) {
+      await act(() => {
+        subscribedHandlers().onCloseNotification(reminderId);
+      });
+    },
+    openStreams() {
+      return streams.map(({ notifications }) => ({ notifications }));
     },
     async closeStream() {
       await act(() => {
