@@ -496,6 +496,41 @@ describe('Stats after local midnight (AC 6, UI draft §3.2, §3.6)', () => {
     expect(alertTexts()).not.toContain(statsRefreshFailed);
   });
 
+  // Review round 2 minor (decisions.md): a daemon in another time zone may
+  // still answer the old date; one answered refetch per browser date.
+  it('asks once per browser date when the daemon answers an older date', async () => {
+    vi.setSystemTime(localMoment(23, 59));
+    const daemon = fourDaemon();
+    await renderStats(daemon);
+
+    vi.setSystemTime(new Date(2026, 10, 20, 0, 1));
+    await daemon.sendState(stateWith({}));
+    await waitFor(() => {
+      expect(daemon.api.getStats).toHaveBeenCalledTimes(2);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    for (const minutes of [2, 3, 4]) {
+      vi.setSystemTime(new Date(2026, 10, 20, 0, minutes));
+      await daemon.sendState(stateWith({}));
+    }
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(daemon.api.getStats).toHaveBeenCalledTimes(2);
+    expect(daemon.api.getExercises).toHaveBeenCalledTimes(2);
+    expect(lastThirtyDaysSection()).toHaveTextContent('21 Oct to 19 Nov.');
+
+    vi.setSystemTime(new Date(2026, 10, 21, 0, 1));
+    await daemon.sendState(stateWith({}));
+
+    await waitFor(() => {
+      expect(daemon.api.getStats).toHaveBeenCalledTimes(3);
+    });
+  });
+
   it('asks no more while the new-day refetch is still out', async () => {
     vi.setSystemTime(localMoment(23, 59));
     const daemon = fourDaemon();
