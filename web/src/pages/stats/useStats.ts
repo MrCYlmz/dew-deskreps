@@ -52,26 +52,27 @@ export function useStats(api: ApiClient): StatsViewModel {
   const latestLoad = useRef(0);
   const latestState = useRef(0);
   const shownTo = useRef<string | null>(null);
-  // The local date the refetch still out was asked on; null while none is
-  // out. A state on that date asks no more, and after a failed refetch the
-  // next state asks again.
-  const loadOutFor = useRef<string | null>(null);
+  // The browser's local date the latest load was asked on, while it is out
+  // or once it was answered; null after it failed. A state on that date asks
+  // no more, so a daemon whose `daily.to` is another date (another time
+  // zone) gets one refetch per browser date; after a failed load the next
+  // state asks again (decisions.md, review round 2).
+  const loadedFor = useRef<string | null>(null);
 
   function load(): void {
     const request = ++latestLoad.current;
     const isLatest = () => mounted.current && request === latestLoad.current;
-    loadOutFor.current = localDate(new Date());
+    loadedFor.current = localDate(new Date());
     Promise.all([api.getStats(), api.getExercises()]).then(
       ([stats, { exercises }]) => {
         if (!isLatest()) return;
-        loadOutFor.current = null;
         shownTo.current = stats.daily.to;
         setShown({ stats, exercises });
         setLoadFailed(false);
       },
       () => {
         if (!isLatest()) return;
-        loadOutFor.current = null;
+        loadedFor.current = null;
         setLoadFailed(true);
       },
     );
@@ -83,7 +84,7 @@ export function useStats(api: ApiClient): StatsViewModel {
     if (
       shownTo.current !== null &&
       isNewLocalDate(now, shownTo.current) &&
-      loadOutFor.current !== localDate(now)
+      loadedFor.current !== localDate(now)
     ) {
       load();
     }
