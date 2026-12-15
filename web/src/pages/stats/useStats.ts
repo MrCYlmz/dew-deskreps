@@ -126,6 +126,9 @@ export function useStats(api: ApiClient): StatsViewModel {
       onReconnected: load,
       // The app opens the log form on Today (GH-23 UI draft Q15).
       onOpenLogForm: () => undefined,
+      // The app shows and closes browser notifications on every view.
+      onShowNotification: () => undefined,
+      onCloseNotification: () => undefined,
     });
     load();
     loadState();
